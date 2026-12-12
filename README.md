@@ -41,7 +41,7 @@ It is a *real* terminal (a pseudo-terminal plus an xterm-compatible emulator), n
 |---|---|
 | **Linux** | ✅ Confirmed working in real Burp (tester report), plus 74 automated checks |
 | **macOS (Apple Silicon)** | ✅ Confirmed working in real Burp (tester report) |
-| **Windows 10/11** | ⚠️ **Untested.** Built to work (ConPTY via pty4j) but never run on Windows |
+| **Windows 10/11** | ⚠️ Built to work (ConPTY via pty4j) but the elevated cmd or power-shell open's in a separate window|
 | **Elevated sessions** | Linux/macOS via `sudo` in the tab; Windows 11 24H2+ via Inline `sudo` (untested); otherwise a separate UAC window |
 
 Screenshots were taken with the default Java look-and-feel, not inside Burp, so Burp's own styling will differ slightly.
