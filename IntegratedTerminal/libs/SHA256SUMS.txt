@@ -1,0 +1,9 @@
+f1fc3ee5ab5de19de1aca0d1e3b9fac490b45be13483020f3414035930bd3566  libs/annotations-compileonly.jar
+e53c0f3e98b3e2f642308ea6f38f78965ce130909e712c6d6f8d98beba6bdfb5  libs/jediterm-core-3.76-src-build.jar
+83e429bab40dd171ae140baf8fab32feb3976df9510c1859d24e66e173828e18  libs/jediterm-ui-3.76-src-build.jar
+4fb141dd8ef6b0585ffceea4bc49602fbc6312fa977e2c488794ea3e6aafecae  libs/jna-5.19.1.jar
+3b3864f5b449e9c3c24b16861524b622b086563f44e0cd8384c8efc5a6052f82  libs/jna-platform-5.19.1.jar
+6163cdd7e635d01bf9f0329f9b4e7f67bb46454497c235e82d129fee470183a7  libs/kotlin-stdlib.jar
+6c61fc56921fc12b24d3a3c2d9b7cdb14a60fcd3ff176561cbacbde178ee1844  libs/montoya-api-2026.7-compileonly.jar
+190f2077816e65f07d72c472c1e59927124c4426525fa6d05957c1ce5647546a  libs/pty4j-0.14.0-src-build.jar
+56e282b3c99c142c52b43b19e70ccbce83114a9fe05fe798e703b8353d06eb5f  libs/slf4j-api.jar
