@@ -17,7 +17,7 @@ Reproduce: `bash build.sh && bash run-tests.sh` (Linux, JDK 21, xvfb). A referen
 
 ## 2. Automated results (Linux, headful JDK under Xvfb)
 
-**SUMMARY: 72 passed, 0 failed, 1 informational** (`SelfTest`), plus **2 passed** in `BurpJnaScenarioTest` (J1, J2) = 74 checks
+**SUMMARY: 96 passed, 0 failed, 2 informational** (`SelfTest`), plus **2 passed** in `BurpJnaScenarioTest` (J1, J2) and **3 passed** in the emulator robustness tests (E1, E2-osc, E2-dcs) = 101 checks
 
 Sections: **A** pure logic and policy · **B** real PTY processes · **C** extension-load simulation with a stubbed Montoya API (a Java dynamic proxy, *not* Burp) · **D** live GUI sessions with real key events · **P** paste protection with real clipboard and dialogs.
 
@@ -47,6 +47,18 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | A22 | Windows: sudo in new-window mode -> external UAC window plus instructions to enable Inline | PASS | [ps, -NoProfile, -NonInteractive, -WindowStyle, Hidden, -Command, Start-Process -FilePath '/opt/pwsh' -ArgumentList '-NoLogo' -Verb RunAs] |
 | A23 | Windows: policy cap below Inline, sudo missing or sudo disabled -> never embedded | PASS |  |
 | A24 | Windows: with neither sudo nor PowerShell available elevation is reported unavailable | PASS |  |
+| A25 | Shared scrollback budget: grants as requested while available, shrinks later tabs, never below 1,000, and is reusable after release | PASS | 200000/100000/1000/50000 |
+| A26 | Export writes owner-only (0600), refuses silent overwrite, never writes through a symlink or onto a directory | PASS | perms600=true noOverwrite=true symlinkRefused=true dirRefused=true |
+| A27 | Elevation accepts a root-owned system shell and refuses shells in world-writable folders or not owned by root | PASS | system=true tmpRejected=true owner=/opt/it_elev_test/sh is not owned by root. |
+| A28 | Windows elevation trust: Program Files/Windows accepted (case-insensitive); user folders, '..', look-alike prefixes and UNC paths refused | PASS |  |
+| A29 | Fuzzing (20,000 random inputs) the paste/name/env/path validators: no exceptions, invariants hold | PASS |  |
+| A30 | Unload runs every step even if one throws, and logs which step failed and why | PASS | [[IntegratedTerminal][ERROR] Unload step failed: boom-step (IllegalStateException: disk on fire)] |
+| A31 | awaitExit never completes exceptionally: a throwing waitFor() (or a stopped pool) yields exit code -1 and a logged error | PASS | viaThrow=-1 afterShutdown=-1 |
+| A32 | Output guard: normal output including well-formed OSC/DCS strings passes through unchanged | PASS |  |
+| A33 | Output guard: a 100,000-character unterminated OSC is cut to 4,096 characters, terminated toward the parser, and a later ESC c (reset) still gets through | PASS | len=4103 |
+| A34 | Output guard: CAN aborts a string, and a new ESC sequence aborts it too (standard terminal behaviour) | PASS | <ESC>]0;abc<ESC>\hello / <ESC>]0;abc<ESC>\<ESC>[31mred |
+| A35 | Output guard: the result never depends on how the stream is split into chunks (300 random streams) | PASS |  |
+| A36 | Output guard: text without escape sequences is untouched | PASS |  |
 | A19 | Theme palettes differ for dark and light; AUTO follows Burp | PASS |  |
 | B1 | Two concurrent sessions run independently (no cross-talk) | PASS |  |
 | B2 | Terminating a session kills the shell and ALL descendants | PASS | descendants=4 survivors=0 |
@@ -60,25 +72,30 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | B10 | ProcessManager.shutdown() leaves no live PTY processes | PASS |  |
 | C1 | initialize() registers the 'Integrated Terminal' suite tab and extension name | PASS | Integrated Terminal |
 | C2 | An unloading handler is registered | PASS |  |
-| C3 | NO process is launched during initialisation (JVM child count unchanged) | PASS | children=0 |
+| C3 | NO process is launched during initialisation (JVM child count unchanged) | PASS | children=1 |
 | C4 | Default tab is present but waits for an explicit 'Start session' | PASS |  |
 | C5 | No listening network socket is created by the extension | PASS | [] |
+| C8 | A settings panel (the configuration form) is registered with Burp's native settings window, with search keywords | PASS | com.integratedterminal.ui.TerminalSettingsPanel@5e955596 |
+| C9 | The toolbar Settings button opens Burp's settings window (not a modal dialog of our own) | PASS | openSettingsWindow calls=1 |
+| C10 | Applying the panel validates, persists through Burp's preference store and saves the new value | PASS | 21 |
 | C6 | Unloading releases all extension threads | PASS | [] |
 | C7 | Initialisation logged no secrets and no errors | PASS | [[IntegratedTerminal] Loaded. No shell is started until you press Start session or New terminal.] |
+| C11 | If settings-panel registration fails the extension still loads and Settings opens the built-in dialog instead | PASS | loaded=true dialog=true |
 | D0 | Session created but not running until started | PASS | NEW |
-| D1 | Session starts a real PTY shell | PASS | RUNNING pid=827 |
+| D1 | Session starts a real PTY shell | PASS | RUNNING pid=977 |
 | D2 | Real keystrokes reach the shell; output is rendered by the emulator | PASS |  |
 | D3 | OSC 52 clipboard-write sequence from output does NOT change the clipboard | PASS | SENTINEL |
 | D4 | OSC title sequences do not rename the tab or the window | PASS | test-tab / EXPECTED_FRAME_TITLE |
 | D5 | Terminal replies to query sequences contain no attacker-controlled text (title is never echoed back) | PASS | replies=033 [ ? 6 c 033 [ > 0 ; 1 0 ; 0 c 033 [ 0 n 033 [ 8 ; 1 R 033 ] 1 0 ; r g b : d 4 d 4 / d 4 d 4 / d 4 d 4 \a |
 | D6 | Screen-clearing / cursor-movement / conceal sequences are handled without error | PASS |  |
-| D7 | 60 MB output flood: UI/session stay responsive and scrollback stays bounded (limit 1000) | PASS | time=8206ms lines=1035 heapDelta=-6MB |
+| D7 | 60 MB output flood: UI/session stay responsive and scrollback stays bounded (limit 1000) | PASS | time=7854ms lines=1033 heapDelta=0MB |
+| D31 | A real shell streaming 80 MB inside an unterminated OSC string: heap stays bounded and ESC c (reset) brings the display back | PASS | heap 6 -> 7 MB |
 | D8 | 300 KB of random binary output does not break the emulator | PASS |  |
 | D9 | Busy indicator tracks a foreground command; Interrupt (Ctrl+C) stops it | PASS | busy=true |
 | D23 | Plain Ctrl+L and Ctrl+F are delivered to the running program (^L ^F), not captured by the terminal UI | PASS |  |
-| D10 | Exported text contains the session output and no control characters | PASS | len=4305 |
+| D10 | Exported text contains the session output and no control characters | PASS | len=4059 |
 | D11 | Live theme + font change applies without error and the session keeps working | PASS |  |
-| D12 | Restart replaces the shell with a new process and kills the old one | PASS | old=827 new=857 |
+| D12 | Restart replaces the shell with a new process and kills the old one | PASS | old=977 new=1011 |
 | D13 | Non-elevated session reports NORMAL privilege (sandbox user is root, so 'verified' is expected here) | PASS | ELEVATED_VERIFIED |
 | D14 | Closing a session terminates its process | PASS |  |
 | D15 | Panel shows default tab without starting any process | PASS | sessions=1 |
@@ -86,15 +103,23 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | D17 | 'New terminal' toolbar button opens and starts a second independent tab | PASS | sessions=2 |
 | D18 | Keyboard shortcut Ctrl+Shift+T opens a new tab | PASS | sessions=3 |
 | D19 | Session count is capped at 16 | PASS | sessions=16 |
-| D20 | Unloading (manager shutdown) terminates every session process | PASS | pids=[864, 870, 875] |
+| D20 | Unloading (manager shutdown) terminates every session process | PASS | pids=[1018, 1024, 1029] |
 | D21 | Unloading releases worker threads | PASS | [] |
 | D22 | Kill requested while the shell is still STARTING does not leave a running shell | PASS | state=TERMINATED live=0 |
-| D24 | Dialog text width follows the font size (36-62 character widths) and stays inside the window; text is fully shown | PASS | widths=[532, 532, 792] heights=[82, 153, 231] |
+| D24 | Dialog text width follows the font size (36-62 character widths) and stays inside the window; text is fully shown | PASS | widths=[528, 528, 792] heights=[82, 153, 231] |
 | D25 | In a small window the dialog never exceeds 90% of the window width | PASS | wide=532 small=396 |
+| D26 | Repaint/blink timer runs while the terminal is visible, is paused while hidden, and resumes when shown again | PASS | visible=true hidden=false reshown=true |
+| D27 | Output that arrives while the terminal is hidden is still captured by the emulator | PASS |  |
+| D28 | Three tabs asking for 200,000 lines share the 300,000-line budget (200k / 100k / 1k), flag the limit, and closing a tab frees its share | PASS | 200000/100000/1000 after-close=199000 |
+| D29a | Cancelling the paste warning leaks no key press (no ^V) to the running program, and only ONE warning is shown for one paste | PASS | cancelDialog=true containsCaretV=false |
+| D29b | Focus owner right after the paste dialog was cancelled (no window manager under Xvfb) | INFO | SafePanel |
+| D29 | Real Ctrl+Shift+V on a multi-line clipboard: confirmation appears; Cancel types nothing; Paste delivers the text (bracketed paste holds it until Enter), which then runs | PASS | dialog1=true nothingTyped=true dialog2=true landed=true heldUntilEnter=true executed=true |
+| D30 | Building the context menu (clipboard probe) shows no dialog and keeps Paste enabled; choosing Paste from the menu does show the warning, and Cancel types nothing | PASS | built=true dialogDuringMenu=false pasteEnabled=true warningOnMenuPaste=true nothingTyped=true |
 | P1 | Single-line paste has ESC/control characters stripped (bracketed-paste break-out) | PASS | ls -la[201~; id |
 | P2 | Multi-line paste shows a confirmation; Cancel pastes nothing | PASS | returned null |
 | P3 | Multi-line paste is delivered only after Paste is chosen | PASS | echo one echo two |
 | P4 | Oversized clipboard (>1,000,000 chars) is refused | PASS | returned null=true |
+| P6 | Paste's enabled-state check reports whether the clipboard holds text, without reading it or showing any dialog | PASS | text=true imageOnly=false |
 | P5 | Bidi override and BEL characters are removed from pasted text | PASS | abc |
 
 ### Notes on specific results
@@ -115,6 +140,12 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 * **Issue 1: elevation pop-up not proportionate to the screen.** Cause: HTML with a hard-coded `width:380px`, which ignores font scale/HiDPI. Fixed with `utils/Dialogs` (width = 38 % of the Burp window, kept between 36 and 62 character widths and never over 90 % of the window); applied to the elevation, confirm, export, paste-preview, settings and session-options dialogs. Tests D24, D25; screenshots in `docs/screenshots/elevation-dialog-*.png`. Not re-verified in real Burp.
 * **Issue 2: on Windows the elevated cmd/PowerShell opened as a separate window, not in the tab.** That was the documented design limit (a non-elevated process cannot host an elevated console). Added an embedded route through Windows 11 24H2+ built-in `sudo --inline` (details in SECURITY.md §4). Pure planning logic is tested (A21–A24); **the real Windows behaviour is untested.**
 
+## 2d. Performance and security review (this pass)
+Results and method: PERFORMANCE.md and SECURITY.md §11. New automated tests: A25 (scrollback budget), A26 (safe export), A27/A28 (elevation trust rules), A29 (20,000-input fuzzing), D26/D27 (timer pause/resume), D28 (budget in live tabs), D29 (real Ctrl+Shift+V paste confirmation end to end). `run-tests.sh` now starts the `openbox` window manager when available, because without one Xvfb loses keyboard focus after dialogs.
+
+## 2e. Review requests and the unbounded-string finding
+See `REVIEW_RESPONSE.md`. New tests: A30 (unload steps), A31 (exit watching), A32 to A36 (output guard), C8 to C11 (native settings panel and its fallback), D30, D29a (paste), D31 (OSC flood from a real shell), P6, E1 (seeded random-byte fuzz through the real emulator), E2 (endless unterminated OSC/DCS memory test).
+
 ## 3. Defects found during testing (all fixed before this report)
 1. **Rendering bug (found by screenshot review):** text cells were drawn black-on-white in the dark theme because JediTerm's deprecated `getDefaultStyle()` was not following the theme. Fixed; re-checked visually in both themes (`docs/screenshots/`). *No automated test covers colours.*
 2. **Unload race (found by code review):** `ProcessManager.shutdown()` could interrupt kills already queued by `session.close()`. Fixed (waits for pending kills, max 6 s). Covered indirectly by D20.
@@ -122,7 +153,16 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 4. **Key capture (found while checking JediTerm defaults):** on Linux/Windows JediTerm binds plain Ctrl+L, Ctrl+F and Ctrl+Up/Down, so the shell, vim and readline never received them. Rebound to Ctrl+Shift variants (Cmd on macOS); regression test D23 (not verified to fail on the old build).
 5. **Hidden failure cause (found by the macOS field report):** start failures showed only pty4j's wrapper message and `Error`s (e.g. `UnsatisfiedLinkError`) were not caught, which would leave a tab stuck on "starting". Fixed: root cause shown, full chain + platform facts logged to Burp's Errors tab, Copy details button; test A20.
 6. **JNA vs Burp's JVM settings (found by the macOS field report, root-caused from JNA source):** see §2b; tests J1, J2.
-7. Two *test* bugs (D10 expected output that had legitimately scrolled out of a 1000-line scrollback; P-section used `null` as its "not finished" marker). Tests corrected; the product was not at fault.
+7. **Always-on repaint timers (found by performance profiling):** every terminal ran a 50 fps UI timer even when hidden. Fixed (pause when not showing, 30 fps cap); tests D26/D27.
+8. **Unbounded memory with many large scrollbacks (found by measurement):** about 137 MB per tab at the 200,000-line maximum. Fixed with a shared 300,000-line budget; tests A25/D28.
+9. **Elevating user-modifiable shells (found by code review):** fixed; tests A27/A28.
+10. **Export could silently replace a file and follow a swapped symlink (found by code review):** fixed; test A26.
+11. **Keyboard focus lost after the paste dialog (found by the end-to-end paste test):** terminal now regains focus; test D29.
+12. **Racy tests (found by a clean-directory rebuild):** B1, B3 and B9 waited for text that also appears in the terminal's echo of the typed command, so they could pass or fail on timing alone. Now they wait for markers that exist only in real shell output (`echo x_$((1+1))_y`). The suite was then run 3 times in a row without failures.
+13. **Unbounded OSC/DCS strings (found by chasing a flaky fuzz test):** hostile output could exhaust Burp's heap and blind a tab. Fixed with `OutputGuard`; A32 to A36, D31, E1, E2.
+14. **`awaitExit` could leave a session RUNNING; status poller could die silently; unload swallowed errors (review requests 2 and 3):** fixed; A30, A31.
+15. **Double paste prompt (observed) and possible Ctrl+V leak on cancel (predicted, not observed):** found when the first attempt at review request 4 (a prompt on every clipboard read) was exercised by the real-keyboard test; fixed by changing the Paste action's enabled-state; D29, D29a (guards the predicted leak), D30.
+16. Several *test* bugs (D10 expected output that had legitimately scrolled out of a 1000-line scrollback; P-section used `null` as its "not finished" marker). Tests corrected; the product was not at fault.
 
 ## 4. NOT verified (you must test these)
 | Area | Why not tested | What to check |
@@ -133,6 +173,7 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | Windows: cmd, Windows PowerShell, PowerShell 7, ConPTY rendering, resize, vim/ssh | No Windows | Open each shell; run `dir`, `vim`, `ssh`; resize window |
 | Windows embedded elevation via `sudo --inline` | No Windows | Windows 11 24H2+: enable sudo in **Inline** mode (Settings > System > For developers), choose "Run as Administrator / Root": dialog mentions Inline mode and Microsoft's warning, UAC prompt appears, the elevated shell appears **in the tab**; `whoami /groups` shows *High Mandatory Level*; interactive programs work; closing the tab ends the elevated shell (check Task Manager); cancelling UAC ends the session cleanly. Paths with spaces (PowerShell 7) must work |
 | Windows external-window fallback | No Windows | With sudo off / Windows 10: confirm -> UAC -> separate elevated window; cancelling UAC shows "not completed"; dialog explains how to enable Inline sudo |
+| Burp's native settings window | Only a stubbed Montoya API was available | Open Burp's Settings, search "terminal": the Integrated Terminal panel appears, Apply works, open terminals update; the toolbar Settings button opens that window |
 | Dialog proportions in Burp at your DPI / font setting | Only Swing default look-and-feel tested | Open the elevation dialog, paste preview, Settings; text should wrap to roughly a third to two thirds of the Burp window |
 | macOS: zsh/bash login shells, `sudo` in PTY, Touch ID | No macOS | Same checks as Linux; verify the Burp-launched shell sees your normal PATH (login shell) |
 | Linux `sudo` embedded elevation | Sandbox has no sudo and runs as root | Elevated session: tab shows `ELEVATED?` then `ELEVATED` after authenticating; `id -u` prints 0; wrong password is handled by sudo itself; closing the tab ends the root shell (check `ps`) |
@@ -145,7 +186,9 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | Session options dialog (start directory, env vars) | Not exercised | Set `FOO=bar`, restart, run `echo $FOO` |
 | Tab rename / context menu / middle-click close | Not exercised | Double-click a tab name; right-click; middle-click |
 | Accessibility (screen reader, keyboard-only use) | Not exercised | Tab through toolbar; verify names/tooltips |
-| Dependency vulnerability scan | No access to NVD/Maven Central | Run OWASP dependency-check on the rebuilt JAR |
+| Dependency vulnerability scan | No scanner or advisory database reachable (one web search returned nothing usable; slf4j-api 1.7.32 showed no flag in a third-party listing, which is weak evidence) | Run OWASP dependency-check or osv-scanner on the rebuilt JAR |
+| Performance inside real Burp, on Windows and on macOS | Measured only on a 1-vCPU Linux sandbox | Watch Burp's CPU/heap with several tabs open; open the Proxy tab and confirm the terminal costs ~nothing |
+| Focus returning to the terminal after dialogs on your desktop | Verified under openbox only | Paste a multi-line clipboard, cancel, keep typing |
 | Large-scale endurance (hours-long sessions, many tabs with heavy output) | Not run | Watch Burp memory over time |
 
 ## 5. Test-to-requirement map (security)

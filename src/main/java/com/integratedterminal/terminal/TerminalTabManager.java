@@ -60,14 +60,19 @@ public final class TerminalTabManager implements TerminalSession.Listener {
     /** Called from the extension unloading handler: closes every session and releases all resources. */
     public void shutdown() {
         shutDown = true;
-        for (TerminalSession s : new ArrayList<>(sessions)) {
-            sessions.remove(s);
-            s.close();
-            for (Listener l : listeners) l.sessionRemoved(s);
+        try {
+            for (TerminalSession s : new ArrayList<>(sessions)) {
+                sessions.remove(s);
+                try { s.close(); } catch (Throwable t) { svc.log().error("Closing a session during unload failed", t); }
+                for (Listener l : listeners) {
+                    try { l.sessionRemoved(s); } catch (Throwable t) { svc.log().error("A listener failed during unload", t); }
+                }
+            }
+        } finally {
+            listeners.clear();
+            try { svc.processes().shutdown(); } catch (Throwable t) { svc.log().error("Stopping processes during unload failed", t); }
+            svc.scheduler().shutdownNow();
         }
-        listeners.clear();
-        svc.processes().shutdown();
-        svc.scheduler().shutdownNow();
     }
 
     private String uniqueName(ShellInfo shell, boolean elevated) {

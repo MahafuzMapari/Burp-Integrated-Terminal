@@ -47,22 +47,28 @@ final class ConfirmingCopyPasteHandler implements TerminalCopyPasteHandler {
         }
         if (raw == null || raw.isEmpty()) return null;
         if (raw.length() > SecurityPolicy.MAX_PASTE_CHARS) {
-            if (!isEnabledProbe()) {
+            {
                 JOptionPane.showMessageDialog(owner, "The clipboard content is too large to paste (limit "
                         + SecurityPolicy.MAX_PASTE_CHARS + " characters).", "Paste blocked", JOptionPane.WARNING_MESSAGE);
             }
             return null;
         }
         SecurityPolicy.PasteResult r = SecurityPolicy.sanitizePaste(raw);
-        if (isEnabledProbe()) return r.text.isEmpty() ? null : r.text; // only checks that the Paste menu item should be enabled
         if (r.text.isEmpty()) return null;
         if (SecurityPolicy.pasteNeedsConfirmation(r.text) && !confirm(r)) return null;
         return r.text;
     }
 
-    /** JediTerm calls getContents(false) only to decide whether "Paste" is enabled; that must never prompt. */
-    private static boolean isEnabledProbe() {
-        return StackWalker.getInstance().walk(s -> s.limit(8).anyMatch(f -> f.getMethodName().equals("getClipboardString")));
+    /**
+     * Cheap "is there text to paste?" check used for the Paste action's enabled state. It never reads the content,
+     * so it can run any number of times (menu building, key handling) without showing the paste warning.
+     */
+    boolean clipboardHasText() {
+        try {
+            return clipboard(false).isDataFlavorAvailable(DataFlavor.stringFlavor);
+        } catch (IllegalStateException e) {
+            return true; // clipboard busy: leave Paste enabled; the real paste re-checks
+        }
     }
 
     private boolean confirm(SecurityPolicy.PasteResult r) {
@@ -88,6 +94,8 @@ final class ConfirmingCopyPasteHandler implements TerminalCopyPasteHandler {
         Object[] options = {"Paste", "Cancel"};
         int choice = JOptionPane.showOptionDialog(owner, p, "Confirm paste", JOptionPane.DEFAULT_OPTION,
                 JOptionPane.WARNING_MESSAGE, null, options, options[1]);
+        // Modal dialogs can leave keyboard focus with nobody (observed without a window manager); give it back to the terminal.
+        SwingUtilities.invokeLater(owner::requestFocusInWindow);
         return choice == 0;
     }
 

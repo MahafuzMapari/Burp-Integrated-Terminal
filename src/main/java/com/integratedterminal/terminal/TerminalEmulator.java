@@ -40,6 +40,7 @@ public final class TerminalEmulator {
     private final SafeSettings provider;
     private final Widget widget;
     private volatile GuardedPtyConnector connector;
+    private volatile com.jediterm.terminal.TtyConnector tty;
 
     public TerminalEmulator(TerminalSettings settings, ThemeManager themes) {
         this.themes = themes;
@@ -51,8 +52,16 @@ public final class TerminalEmulator {
     public JComponent component() { return widget.getComponent(); }
 
     public void attach(PtyProcess process) {
-        connector = new GuardedPtyConnector(process);
-        widget.setTtyConnector(connector);
+        GuardedPtyConnector c = new GuardedPtyConnector(process);
+        connector = c;
+        attachConnector(c);
+    }
+
+    /** Package-private so tests can feed recorded or random output through the real emulator without a shell. */
+    void attachConnector(com.jediterm.terminal.TtyConnector c) {
+        com.jediterm.terminal.TtyConnector guarded = new GuardingTtyConnector(c); // bounds untrusted control strings (see OutputGuard)
+        tty = guarded;
+        widget.setTtyConnector(guarded);
         widget.start();
     }
 
@@ -122,7 +131,7 @@ public final class TerminalEmulator {
     /** Stops the emulator threads and releases the widget. Does not kill the process (ProcessManager does). */
     public void dispose() {
         try { widget.close(); } catch (RuntimeException ignored) { /* already closed */ }
-        GuardedPtyConnector c = connector;
+        com.jediterm.terminal.TtyConnector c = tty;
         if (c != null) { try { c.close(); } catch (RuntimeException ignored) { /* already closed */ } }
     }
 
@@ -187,18 +196,79 @@ public final class TerminalEmulator {
         @Override public int caretBlinkingMs() { return s.cursorBlink ? 505 : 0; }
         @Override public int getBufferMaxLinesCount() { return s.scrollback; }
         @Override public boolean scrollToBottomOnTyping() { return true; }
+        /** 30 frames/s is smooth for text and costs 40 % fewer UI-thread timer events than JediTerm's default of 50. */
+        @Override public int maxRefreshRate() { return 30; }
     }
 
     @SuppressWarnings("serial")
     static final class SafePanel extends TerminalPanel {
-        SafePanel(SettingsProvider sp, TerminalTextBuffer tb, StyleState ss) { super(sp, tb, ss); }
+        private String pasteActionName;
+
+        SafePanel(SettingsProvider sp, TerminalTextBuffer tb, StyleState ss) {
+            super(sp, tb, ss);
+            pasteActionName = sp.getPasteActionPresentation().getName();
+            // JediTerm runs a repaint/blink timer for every terminal, visible or not. Hidden terminals (other tabs, or the
+            // whole extension tab while the user works elsewhere in Burp) would keep waking the UI thread, so the timer is
+            // paused while the panel is not showing and resumed (with a repaint) when it is shown again.
+            addHierarchyListener(e -> {
+                if ((e.getChangeFlags() & java.awt.event.HierarchyEvent.SHOWING_CHANGED) != 0) syncTimerWithVisibility();
+            });
+            javax.swing.SwingUtilities.invokeLater(this::syncTimerWithVisibility);
+        }
+
+        /** Reflection on a private JediTerm field; if it ever fails the timer simply keeps running (safe default). */
+        private javax.swing.Timer repaintTimer() {
+            try {
+                java.lang.reflect.Field f = TerminalPanel.class.getDeclaredField("myRepaintTimer");
+                f.setAccessible(true);
+                return (javax.swing.Timer) f.get(this);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                return null;
+            }
+        }
+
+        void syncTimerWithVisibility() {
+            javax.swing.Timer t = repaintTimer();
+            if (t == null) return;
+            if (isShowing()) {
+                if (!t.isRunning()) { t.start(); repaint(); }
+            } else if (t.isRunning()) {
+                t.stop();
+            }
+        }
+
+        boolean isRepaintTimerRunning() {
+            javax.swing.Timer t = repaintTimer();
+            return t != null && t.isRunning();
+        }
+
+        private ConfirmingCopyPasteHandler pasteHandler; // assigned from createCopyPasteHandler(), which the super constructor calls
 
         // Invoked from the TerminalPanel constructor; must only capture 'this'.
         @Override protected com.jediterm.terminal.TerminalCopyPasteHandler createCopyPasteHandler() {
-            return new ConfirmingCopyPasteHandler(this);
+            pasteHandler = new ConfirmingCopyPasteHandler(this);
+            return pasteHandler;
         }
 
-        void refreshFont() { reinitFontAndResize(); }
+        /**
+         * JediTerm decides whether "Paste" is enabled by reading the clipboard through the paste handler, and it does so
+         * before running the action, for the keyboard shortcut as well as the menu. The handler is the security check for
+         * real pastes, so the enabled-state must not go through it (the user would be asked twice, and cancelling the
+         * first question would leak the key press to the shell). Paste's enabled-state is replaced by a check that does
+         * not read the content; the handler is then reached only when text is actually being pasted.
+         */
+        @Override public java.util.List<com.jediterm.terminal.ui.TerminalAction> getActions() {
+            java.util.List<com.jediterm.terminal.ui.TerminalAction> actions = super.getActions();
+            ConfirmingCopyPasteHandler h = pasteHandler;
+            if (h != null && pasteActionName != null) {
+                for (com.jediterm.terminal.ui.TerminalAction a : actions) {
+                    if (pasteActionName.equals(a.getName())) a.withEnabledSupplier(h::clipboardHasText);
+                }
+            }
+            return actions;
+        }
+
+                void refreshFont() { reinitFontAndResize(); }
     }
 
     @SuppressWarnings("serial")

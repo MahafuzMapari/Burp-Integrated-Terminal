@@ -64,18 +64,32 @@ public final class ProcessManager {
         return p;
     }
 
-    /** Completes when the process exits (exit code), without blocking any UI thread. */
+    /**
+     * Completes when the process exits (exit code), without blocking any UI thread. The returned future <b>never</b>
+     * completes exceptionally: if waiting fails for any reason (unexpected runtime exception, interrupted thread, the
+     * worker pool already shut down) the error is logged and the future completes with the sentinel exit code {@code -1},
+     * so every session is guaranteed to reach a terminal state.
+     */
     public CompletableFuture<Integer> awaitExit(UUID sessionId, PtyProcess p) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                int code = p.waitFor();
-                live.remove(sessionId, p);
-                return code;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return -1;
-            }
-        }, pool);
+        try {
+            return CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return p.waitFor();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return -1;
+                        }
+                    }, pool)
+                    .exceptionally(t -> {
+                        log.error("Waiting for a terminal process failed", t);
+                        return -1;
+                    })
+                    .whenComplete((code, t) -> live.remove(sessionId, p));
+        } catch (java.util.concurrent.RejectedExecutionException e) { // pool already shut down (unloading)
+            log.error("Could not wait for a terminal process", e);
+            live.remove(sessionId, p);
+            return CompletableFuture.completedFuture(-1);
+        }
     }
 
     /** Terminates the session's process tree; completes with the number of processes that could not be stopped. */
@@ -89,6 +103,16 @@ public final class ProcessManager {
     }
 
     public boolean hasChildProcesses(PtyProcess p) {
+        if (OsUtil.family() == OsUtil.Family.LINUX) {
+            // O(1) on Linux: the kernel lists a task's children directly (needs CONFIG_PROC_CHILDREN, common).
+            // A non-empty list is definitive; for an empty list or a missing file we fall back to the portable scan.
+            try {
+                long pid = p.pid();
+                String kids = Files.readString(Path.of("/proc", Long.toString(pid), "task", Long.toString(pid), "children"));
+                if (!kids.isBlank()) return true;
+                return false;
+            } catch (IOException | RuntimeException ignored) { /* fall through to the portable path */ }
+        }
         try {
             return ProcessHandle.of(p.pid()).map(h -> h.children().findAny().isPresent()).orElse(false);
         } catch (RuntimeException e) {

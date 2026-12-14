@@ -52,6 +52,7 @@ public final class SelfTest {
     static final TestResults R = new TestResults();
     static final LoggingManager LOG = new LoggingManager(null);
     static final Path TMP = Path.of("/tmp/it_tests");
+    static final String SYMBOLS = "=;'\"$\n\r\0";
 
     public static void main(String[] args) throws Exception {
         Files.createDirectories(TMP);
@@ -141,6 +142,134 @@ public final class SelfTest {
                         && PrivilegeManager.planWindows(ps7, "sudo", true, 3, 3, "ps", false).mode() == PrivilegeManager.Mode.EMBEDDED_SUDO, "");
         R.check("A24", "Windows: with neither sudo nor PowerShell available elevation is reported unavailable",
                 PrivilegeManager.planWindows(ps7, "sudo", false, 0, 3, "ps", false).mode() == PrivilegeManager.Mode.UNAVAILABLE, "");
+        com.integratedterminal.terminal.ScrollbackBudget bud = new com.integratedterminal.terminal.ScrollbackBudget();
+        int g1 = bud.acquire(200_000), g2 = bud.acquire(200_000), g3 = bud.acquire(200_000);
+        bud.release(g1);
+        int g4 = bud.acquire(50_000);
+        R.check("A25", "Shared scrollback budget: grants as requested while available, shrinks later tabs, never below 1,000, and is reusable after release",
+                g1 == 200_000 && g2 == 100_000 && g3 == 1_000 && g4 == 50_000 && bud.used() == g2 + g3 + g4, g1 + "/" + g2 + "/" + g3 + "/" + g4);
+        // safe export
+        Path ex = Files.createTempDirectory("it_export");
+        Path f1 = ex.resolve("out.txt");
+        com.integratedterminal.utils.SafeFiles.writeOwnerOnly(f1, "secret-output", false);
+        boolean perms600 = Files.getPosixFilePermissions(f1).equals(PosixFilePermissions.fromString("rw-------")) && Files.readString(f1).equals("secret-output");
+        boolean refusedOverwrite = false;
+        try { com.integratedterminal.utils.SafeFiles.writeOwnerOnly(f1, "x", false); } catch (java.nio.file.FileAlreadyExistsException e) { refusedOverwrite = true; }
+        com.integratedterminal.utils.SafeFiles.writeOwnerOnly(f1, "replaced", true);
+        Path victim = ex.resolve("victim.txt"); Files.writeString(victim, "ORIGINAL");
+        Path link = ex.resolve("link.txt"); Files.createSymbolicLink(link, victim);
+        boolean refusedLink = false;
+        try { com.integratedterminal.utils.SafeFiles.writeOwnerOnly(link, "PWNED", true); } catch (IOException e) { refusedLink = true; }
+        boolean dirRefused = false;
+        try { com.integratedterminal.utils.SafeFiles.writeOwnerOnly(ex, "x", true); } catch (IOException e) { dirRefused = true; }
+        R.check("A26", "Export writes owner-only (0600), refuses silent overwrite, never writes through a symlink or onto a directory",
+                perms600 && refusedOverwrite && Files.readString(f1).equals("replaced") && refusedLink && Files.readString(victim).equals("ORIGINAL") && dirRefused,
+                "perms600=" + perms600 + " noOverwrite=" + refusedOverwrite + " symlinkRefused=" + refusedLink + " dirRefused=" + dirRefused);
+
+        // elevation trust (Unix rules; the sandbox user is root, which lets us build a non-root-owned file)
+        boolean sysOk = SecurityPolicy.validateForElevationUnix(Path.of("/bin/bash")).isEmpty();
+        Path tmpCopy = TMP.resolve("bashcopy"); Files.copy(Path.of("/bin/bash"), tmpCopy, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        Files.setPosixFilePermissions(tmpCopy, PosixFilePermissions.fromString("rwxr-xr-x"));
+        boolean tmpRejected = SecurityPolicy.validateForElevationUnix(tmpCopy).isPresent(); // /tmp is world-writable
+        boolean ownerRejected = true; String ownerDetail = "skipped (not root)";
+        if (new ProcessBuilder("id", "-u").start().inputReader().readLine().trim().equals("0")) {
+            Path dir = Path.of("/opt/it_elev_test"); Files.createDirectories(dir);
+            Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwxr-xr-x"));
+            Path userOwned = dir.resolve("sh"); Files.copy(Path.of("/bin/bash"), userOwned, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.setPosixFilePermissions(userOwned, PosixFilePermissions.fromString("rwxr-xr-x"));
+            new ProcessBuilder("chown", "nobody", userOwned.toString()).start().waitFor();
+            var r = SecurityPolicy.validateForElevationUnix(userOwned);
+            ownerRejected = r.isPresent() && r.get().contains("not owned by root"); ownerDetail = r.orElse("accepted!");
+            Files.deleteIfExists(userOwned); Files.deleteIfExists(dir);
+        }
+        R.check("A27", "Elevation accepts a root-owned system shell and refuses shells in world-writable folders or not owned by root",
+                sysOk && tmpRejected && ownerRejected, "system=" + sysOk + " tmpRejected=" + tmpRejected + " owner=" + ownerDetail);
+        List<String> roots = List.of("C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)");
+        R.check("A28", "Windows elevation trust: Program Files/Windows accepted (case-insensitive); user folders, '..', look-alike prefixes and UNC paths refused",
+                SecurityPolicy.validateForElevationWindows("C:\\Program Files\\PowerShell\\7\\pwsh.exe", roots).isEmpty()
+                        && SecurityPolicy.validateForElevationWindows("c:\\windows\\system32\\cmd.exe", roots).isEmpty()
+                        && SecurityPolicy.validateForElevationWindows("C:\\Users\\bob\\scoop\\shims\\pwsh.exe", roots).isPresent()
+                        && SecurityPolicy.validateForElevationWindows("C:\\Program Files\\..\\Users\\bob\\x.exe", roots).isPresent()
+                        && SecurityPolicy.validateForElevationWindows("C:\\Program Files Evil\\x.exe", roots).isPresent()
+                        && SecurityPolicy.validateForElevationWindows("\\\\server\\share\\x.exe", roots).isPresent(), "");
+
+        // randomised input fuzzing of the sanitising functions
+        java.util.Random rnd = new java.util.Random(42);
+        boolean fuzzOk = true; String fuzzDetail = "";
+        for (int i = 0; i < 20000 && fuzzOk; i++) {
+            StringBuilder sb = new StringBuilder();
+            int len = rnd.nextInt(80);
+            for (int j = 0; j < len; j++) {
+                int k = rnd.nextInt(10);
+                sb.append(k < 3 ? (char) rnd.nextInt(0x20) : k < 5 ? (char) (0x7f + rnd.nextInt(0x30)) : k < 6 ? (char) (0x2020 + rnd.nextInt(0x60)) : k < 7 ? SYMBOLS.charAt(rnd.nextInt(SYMBOLS.length())) : (char) (32 + rnd.nextInt(95)));
+            }
+            String in = sb.toString();
+            try {
+                SecurityPolicy.PasteResult pr = SecurityPolicy.sanitizePaste(in);
+                for (char c : pr.text.toCharArray()) if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r') || (c >= 0x7f && c <= 0x9f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) { fuzzOk = false; fuzzDetail = "paste leaked control char"; }
+                String nm = SecurityPolicy.sanitizeName(in, "T");
+                if (nm.length() > SecurityPolicy.MAX_NAME_CHARS || nm.isEmpty() || nm.chars().anyMatch(c -> c < 0x20)) { fuzzOk = false; fuzzDetail = "name invariant"; }
+                var env = SecurityPolicy.parseEnvText(in);
+                for (var e : env.vars.entrySet()) if (!e.getKey().matches("[A-Za-z_][A-Za-z0-9_]{0,127}") || e.getValue().indexOf('\0') >= 0) { fuzzOk = false; fuzzDetail = "env invariant"; }
+                SecurityPolicy.validateWorkingDirectory(in);
+                try { SecurityPolicy.validateExecutable(Path.of("/").resolve(in.replace('\0', 'x').replace('/', '_'))); }
+                catch (java.nio.file.InvalidPathException ignored) { /* callers catch this when building a Path from user text */ }
+                SecurityPolicy.validateForElevationWindows(in, roots);
+                com.integratedterminal.utils.Diagnostics.chain(new RuntimeException(in));
+            } catch (Throwable t) { fuzzOk = false; fuzzDetail = t.toString(); }
+        }
+        R.check("A29", "Fuzzing (20,000 random inputs) the paste/name/env/path validators: no exceptions, invariants hold", fuzzOk, fuzzDetail);
+
+        // unload steps: one failing step must not stop the others, and the failure must be logged
+        List<String> unloadLogs = new ArrayList<>(); List<String> ran = new ArrayList<>();
+        Object unloadLogging = stub(burp.api.montoya.logging.Logging.class, (n, args2) -> { if (args2.length > 0 && args2[0] instanceof String) unloadLogs.add((String) args2[0]); return null; });
+        int failed = com.integratedterminal.utils.Unloader.runAll(new LoggingManager((burp.api.montoya.logging.Logging) unloadLogging), List.of(
+                new com.integratedterminal.utils.Unloader.Step("first", () -> ran.add("first")),
+                new com.integratedterminal.utils.Unloader.Step("boom-step", () -> { throw new IllegalStateException("disk on fire"); }),
+                new com.integratedterminal.utils.Unloader.Step("last", () -> ran.add("last"))));
+        R.check("A30", "Unload runs every step even if one throws, and logs which step failed and why",
+                failed == 1 && ran.equals(List.of("first", "last")) && unloadLogs.stream().anyMatch(l -> l.contains("boom-step") && l.contains("IllegalStateException")), unloadLogs.toString());
+
+        // exit watching must always end in a terminal state, even when waitFor() throws
+        List<String> pmLogs = new ArrayList<>();
+        Object pmLogging = stub(burp.api.montoya.logging.Logging.class, (n, args2) -> { if (args2.length > 0 && args2[0] instanceof String) pmLogs.add((String) args2[0]); return null; });
+        ProcessManager pmx = new ProcessManager(new LoggingManager((burp.api.montoya.logging.Logging) pmLogging));
+        int viaThrow = pmx.awaitExit(UUID.randomUUID(), new ThrowingPty()).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        pmx.shutdown();
+        int afterShutdown = pmx.awaitExit(UUID.randomUUID(), new ThrowingPty()).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        R.check("A31", "awaitExit never completes exceptionally: a throwing waitFor() (or a stopped pool) yields exit code -1 and a logged error",
+                viaThrow == -1 && afterShutdown == -1 && pmLogs.stream().anyMatch(l -> l.contains("Waiting for a terminal process failed")), "viaThrow=" + viaThrow + " afterShutdown=" + afterShutdown);
+        // output guard (bounded control strings)
+        com.integratedterminal.terminal.OutputGuard g0 = new com.integratedterminal.terminal.OutputGuard();
+        String normal = "plain \u001b[31mred\u001b[0m text\r\n\u001b]0;title\u0007after \u001b]2;t2\u001b\\ and \u001bP1$r\u009cend";
+        boolean passthrough = g0.filter(normal).equals(normal);
+        String longStr = "\u001b]0;" + "A".repeat(100_000);
+        String guarded = new com.integratedterminal.terminal.OutputGuard().filter(longStr + "\u001bcZ");
+        boolean capped = guarded.length() <= com.integratedterminal.terminal.OutputGuard.MAX_STRING_CHARS + 16 && guarded.endsWith("\u001b\\\u001bcZ".substring(0, 2) + "\u001bcZ");
+        R.check("A32", "Output guard: normal output including well-formed OSC/DCS strings passes through unchanged", passthrough, "");
+        R.check("A33", "Output guard: a 100,000-character unterminated OSC is cut to 4,096 characters, terminated toward the parser, and a later ESC c (reset) still gets through",
+                capped && guarded.contains("\u001b\\"), "len=" + guarded.length());
+        String can = new com.integratedterminal.terminal.OutputGuard().filter("\u001b]0;abc\u0018hello");
+        String esc = new com.integratedterminal.terminal.OutputGuard().filter("\u001b]0;abc\u001b[31mred");
+        R.check("A34", "Output guard: CAN aborts a string, and a new ESC sequence aborts it too (standard terminal behaviour)",
+                can.equals("\u001b]0;abc\u001b\\hello") && esc.equals("\u001b]0;abc\u001b\\\u001b[31mred"), can.replace("\u001b", "<ESC>") + " / " + esc.replace("\u001b", "<ESC>"));
+        java.util.Random grnd = new java.util.Random(7);
+        boolean chunkInvariant = true, bounded = true;
+        for (int t = 0; t < 300 && chunkInvariant; t++) {
+            StringBuilder in = new StringBuilder();
+            int n = 200 + grnd.nextInt(30_000);
+            for (int i = 0; i < n; i++) { int k = grnd.nextInt(40); in.append(k == 0 ? '\u001b' : k == 1 ? ']' : k == 2 ? 'P' : k == 3 ? '\\' : k == 4 ? '\u0007' : k == 5 ? '\u0018' : k == 6 ? '\u009d' : (char) (32 + grnd.nextInt(95))); }
+            String whole = new com.integratedterminal.terminal.OutputGuard().filter(in.toString());
+            com.integratedterminal.terminal.OutputGuard cg = new com.integratedterminal.terminal.OutputGuard();
+            StringBuilder pieces = new StringBuilder(); char[] arr = in.toString().toCharArray();
+            for (int i = 0; i < arr.length; ) { int len = Math.min(arr.length - i, 1 + grnd.nextInt(97)); cg.filter(arr, i, len, pieces); i += len; }
+            if (!whole.contentEquals(pieces)) chunkInvariant = false;
+            if (whole.length() > in.length() + 4 * 1000) bounded = false;
+        }
+        R.check("A35", "Output guard: the result never depends on how the stream is split into chunks (300 random streams)", chunkInvariant && bounded, "");
+        String noStrings = "no escapes here \u0001\u0002\u0003 \u00e9\u4e2d".repeat(500);
+        R.check("A36", "Output guard: text without escape sequences is untouched", new com.integratedterminal.terminal.OutputGuard().filter(noStrings).equals(noStrings), "");
+
         ThemeManager tm = new ThemeManager(() -> true);
         TerminalSettings dark = new TerminalSettings(); dark.theme = TerminalSettings.ThemeMode.DARK;
         TerminalSettings light = new TerminalSettings(); light.theme = TerminalSettings.ThemeMode.LIGHT;
@@ -149,6 +278,19 @@ public final class SelfTest {
     }
 
     // ===================================================================== B: processes
+
+    /** A process whose waitFor() blows up, to prove sessions cannot get stuck in RUNNING. */
+    static final class ThrowingPty extends com.pty4j.PtyProcess {
+        @Override public void setWinSize(com.pty4j.WinSize w) { }
+        @Override public com.pty4j.WinSize getWinSize() { return new com.pty4j.WinSize(80, 24); }
+        @Override public java.io.OutputStream getOutputStream() { return java.io.OutputStream.nullOutputStream(); }
+        @Override public java.io.InputStream getInputStream() { return java.io.InputStream.nullInputStream(); }
+        @Override public java.io.InputStream getErrorStream() { return java.io.InputStream.nullInputStream(); }
+        @Override public int waitFor() { throw new IllegalStateException("simulated failure inside waitFor"); }
+        @Override public int exitValue() { throw new IllegalThreadStateException(); }
+        @Override public void destroy() { }
+        @Override public boolean isAlive() { return true; }
+    }
 
     static final class Pty {
         final PtyProcess p; final StringBuffer out = new StringBuffer();
@@ -177,9 +319,9 @@ public final class SelfTest {
         ProcessManager pm = new ProcessManager(LOG);
         UUID ia = UUID.randomUUID(), ib = UUID.randomUUID();
         Pty a = new Pty(pm, ia, bash(), env()), b = new Pty(pm, ib, bash(), env());
-        a.send("echo aaa_marker_one\n"); b.send("echo bbb_marker_two\n");
-        boolean got = a.waitFor("aaa_marker_one", 5000) && b.waitFor("bbb_marker_two", 5000);
-        R.check("B1", "Two concurrent sessions run independently (no cross-talk)", got && a.out.indexOf("bbb_marker_two") < 0 && b.out.indexOf("aaa_marker_one") < 0, "");
+        a.send("echo aaa_$((1+1))_one\n"); b.send("echo bbb_$((1+1))_two\n");
+        boolean got = a.waitFor("aaa_2_one", 5000) && b.waitFor("bbb_2_two", 5000); // markers exist only in real shell output, not in the echoed input
+        R.check("B1", "Two concurrent sessions run independently (no cross-talk)", got && a.out.indexOf("bbb_2_two") < 0 && b.out.indexOf("aaa_2_one") < 0, "");
 
         a.send("sh -c 'sleep 311 & sleep 312 & wait' &\nsleep 313 &\necho spawned_ok\n");
         a.waitFor("spawned_ok", 5000); Thread.sleep(700);
@@ -190,8 +332,8 @@ public final class SelfTest {
         Thread.sleep(500);
         boolean allDead = tree.size() >= 3 && tree.stream().noneMatch(SelfTest::alive) && !alive(pidA);
         R.check("B2", "Terminating a session kills the shell and ALL descendants", allDead, "descendants=" + tree.size() + " survivors=" + left);
-        b.send("echo still_alive_b\n");
-        R.check("B3", "Terminating one session leaves another untouched and responsive", b.waitFor("still_alive_b", 5000) && alive(b.p.pid()), "");
+        b.send("echo still_$((20+22))_alive\n");
+        R.check("B3", "Terminating one session leaves another untouched and responsive", b.waitFor("still_42_alive", 5000) && alive(b.p.pid()), "");
 
         b.send("(setsid sleep 314 &)\necho daemon_started\n");
         b.waitFor("daemon_started", 5000); Thread.sleep(500);
@@ -218,7 +360,7 @@ public final class SelfTest {
         Map<String, String> base = new HashMap<>(System.getenv());
         base.put("JAVA_TOOL_OPTIONS", "EVILJVMFLAG"); base.put("LD_PRELOAD", "/nonexistent/evil.so"); base.put("SECRET_BURP_THING", "x");
         Pty e = new Pty(pm, UUID.randomUUID(), bash(), SecurityPolicy.buildEnvironment(base, TerminalSettings.EnvMode.INHERIT_FILTERED, Map.of()));
-        e.send("env\necho env_done\n"); e.waitFor("env_done", 5000);
+        e.send("env\necho env_$((1+1))_done\n"); e.waitFor("env_2_done", 5000);
         String eo = e.out.toString();
         R.check("B9", "Child shell does not see JAVA_TOOL_OPTIONS / LD_PRELOAD and gets TERM=xterm-256color", !eo.contains("EVILJVMFLAG") && !eo.contains("evil.so") && eo.contains("TERM=xterm-256color"), "");
         pm.shutdown();
@@ -238,43 +380,110 @@ public final class SelfTest {
         });
     }
 
+    /** A stubbed Montoya API that records what the extension registers (this is a simulation, not Burp). */
+    static final class Fixture {
+        final AtomicReference<String> tabTitle = new AtomicReference<>();
+        final AtomicReference<Component> tab = new AtomicReference<>();
+        final AtomicReference<String> name = new AtomicReference<>();
+        final AtomicReference<Object> unload = new AtomicReference<>();
+        final AtomicReference<Object> settingsPanel = new AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicInteger openSettingsCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final List<String> logs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final Map<String, Object> prefSets = new java.util.concurrent.ConcurrentHashMap<>();
+        final MontoyaApi api;
+
+        Fixture(boolean settingsRegistrationFails) {
+            Object prefs = stub(burp.api.montoya.persistence.Preferences.class, (n, a) -> { if (n.startsWith("set")) prefSets.put((String) a[0], a[1]); return null; });
+            Object persistence = stub(burp.api.montoya.persistence.Persistence.class, (n, a) -> n.equals("preferences") ? prefs : null);
+            Object ext = stub(burp.api.montoya.extension.Extension.class, (n, a) -> {
+                if (n.equals("setName")) name.set((String) a[0]);
+                if (n.equals("registerUnloadingHandler")) unload.set(a[0]);
+                return null; });
+            Object logging = stub(burp.api.montoya.logging.Logging.class, (n, a) -> { if (a.length > 0 && a[0] instanceof String) logs.add((String) a[0]); return null; });
+            Object ui = stub(burp.api.montoya.ui.UserInterface.class, (n, a) -> {
+                if (n.equals("currentTheme")) return Theme.DARK;
+                if (n.equals("registerSuiteTab")) { tabTitle.set((String) a[0]); tab.set((Component) a[1]); }
+                if (n.equals("registerSettingsPanel")) {
+                    if (settingsRegistrationFails) throw new UnsupportedOperationException("settings panels not supported by this Burp");
+                    settingsPanel.set(a[0]);
+                }
+                if (n.equals("openSettingsWindow")) openSettingsCalls.incrementAndGet();
+                return null; });
+            api = (MontoyaApi) stub(MontoyaApi.class, (n, a) -> {
+                switch (n) { case "extension": return ext; case "logging": return logging; case "persistence": return persistence; case "userInterface": return ui; default: return null; } });
+        }
+
+        void unload() { ((burp.api.montoya.extension.ExtensionUnloadingHandler) unload.get()).extensionUnloaded(); }
+    }
+
+    static boolean waitForShowingDialog(String title, long ms) throws Exception {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            for (java.awt.Window w : java.awt.Window.getWindows()) if (w instanceof javax.swing.JDialog && w.isShowing() && title.equals(((javax.swing.JDialog) w).getTitle())) return true;
+            Thread.sleep(80);
+        }
+        return false;
+    }
+
+    static void disposeDialogs() throws Exception {
+        SwingUtilities.invokeAndWait(() -> { for (java.awt.Window w : java.awt.Window.getWindows()) if (w instanceof javax.swing.JDialog && w.isShowing()) w.dispose(); });
+    }
+
     static void sectionC() throws Exception {
-        AtomicReference<String> tabTitle = new AtomicReference<>();
-        AtomicReference<Component> tab = new AtomicReference<>();
-        AtomicReference<String> name = new AtomicReference<>();
-        AtomicReference<Object> unload = new AtomicReference<>();
-        List<String> logs = new ArrayList<>();
-        Object prefs = stub(burp.api.montoya.persistence.Preferences.class, (n, a) -> null);
-        Object persistence = stub(burp.api.montoya.persistence.Persistence.class, (n, a) -> n.equals("preferences") ? prefs : null);
-        Object ext = stub(burp.api.montoya.extension.Extension.class, (n, a) -> {
-            if (n.equals("setName")) name.set((String) a[0]);
-            if (n.equals("registerUnloadingHandler")) unload.set(a[0]);
-            return null; });
-        Object logging = stub(burp.api.montoya.logging.Logging.class, (n, a) -> { if (a.length > 0 && a[0] instanceof String) logs.add((String) a[0]); return null; });
-        Object ui = stub(burp.api.montoya.ui.UserInterface.class, (n, a) -> {
-            if (n.equals("currentTheme")) return Theme.DARK;
-            if (n.equals("registerSuiteTab")) { tabTitle.set((String) a[0]); tab.set((Component) a[1]); }
-            return null; });
-        MontoyaApi api = (MontoyaApi) stub(MontoyaApi.class, (n, a) -> {
-            switch (n) { case "extension": return ext; case "logging": return logging; case "persistence": return persistence; case "userInterface": return ui; default: return null; } });
+        Fixture fx = new Fixture(false);
+        MontoyaApi api = fx.api;
+        AtomicReference<Component> tab = fx.tab; AtomicReference<Object> unload = fx.unload; List<String> logs = fx.logs;
 
         long childrenBefore = ProcessHandle.current().children().count();
         Set<Long> inodesBefore = listeningInodes();
         new IntegratedTerminalExtension().initialize(api);
         Thread.sleep(800);
-        R.check("C1", "initialize() registers the 'Integrated Terminal' suite tab and extension name", "Integrated Terminal".equals(tabTitle.get()) && tab.get() != null && "Integrated Terminal".equals(name.get()), String.valueOf(tabTitle.get()));
+        R.check("C1", "initialize() registers the 'Integrated Terminal' suite tab and extension name", "Integrated Terminal".equals(fx.tabTitle.get()) && tab.get() != null && "Integrated Terminal".equals(fx.name.get()), String.valueOf(fx.tabTitle.get()));
         R.check("C2", "An unloading handler is registered", unload.get() instanceof burp.api.montoya.extension.ExtensionUnloadingHandler, "");
         R.check("C3", "NO process is launched during initialisation (JVM child count unchanged)", ProcessHandle.current().children().count() == childrenBefore, "children=" + ProcessHandle.current().children().count());
         AbstractButton start = findButton(tab.get(), "Start session");
         R.check("C4", "Default tab is present but waits for an explicit 'Start session'", start != null, "");
         Set<Long> inodesAfter = listeningInodes(); inodesAfter.removeAll(inodesBefore);
         R.check("C5", "No listening network socket is created by the extension", inodesAfter.isEmpty(), inodesAfter.toString());
-        ((burp.api.montoya.extension.ExtensionUnloadingHandler) unload.get()).extensionUnloaded();
+
+        // --- configuration lives in Burp's native settings window
+        Object sp = fx.settingsPanel.get();
+        boolean registered = sp instanceof burp.api.montoya.ui.settings.SettingsPanel
+                && ((burp.api.montoya.ui.settings.SettingsPanel) sp).uiComponent() instanceof com.integratedterminal.ui.SettingsForm
+                && ((burp.api.montoya.ui.settings.SettingsPanel) sp).keywords().contains("terminal");
+        R.check("C8", "A settings panel (the configuration form) is registered with Burp's native settings window, with search keywords", registered, String.valueOf(sp));
+        SwingUtilities.invokeAndWait(() -> findButton(tab.get(), "Settings").doClick());
+        Thread.sleep(500);
+        boolean noDialog = true; for (java.awt.Window w : java.awt.Window.getWindows()) if (w instanceof javax.swing.JDialog && w.isShowing()) noDialog = false;
+        R.check("C9", "The toolbar Settings button opens Burp's settings window (not a modal dialog of our own)", fx.openSettingsCalls.get() == 1 && noDialog, "openSettingsWindow calls=" + fx.openSettingsCalls.get());
+        com.integratedterminal.ui.SettingsForm form = (com.integratedterminal.ui.SettingsForm) ((burp.api.montoya.ui.settings.SettingsPanel) sp).uiComponent();
+        java.lang.reflect.Field fsf = com.integratedterminal.ui.SettingsForm.class.getDeclaredField("fontSize"); fsf.setAccessible(true);
+        boolean[] applied = new boolean[1];
+        SwingUtilities.invokeAndWait(() -> { ((javax.swing.JSpinner) uncheckedGet(fsf, form)).setValue(21); applied[0] = form.apply(); });
+        R.check("C10", "Applying the panel validates, persists through Burp's preference store and saves the new value", applied[0] && Integer.valueOf(21).equals(fx.prefSets.get("integratedterminal.fontSize")), String.valueOf(fx.prefSets.get("integratedterminal.fontSize")));
+
+        fx.unload();
         long end = System.currentTimeMillis() + 4000; boolean threadsGone = false;
         while (System.currentTimeMillis() < end) { if (itThreads().isEmpty()) { threadsGone = true; break; } Thread.sleep(100); }
         R.check("C6", "Unloading releases all extension threads", threadsGone, itThreads().toString());
         R.check("C7", "Initialisation logged no secrets and no errors", logs.stream().noneMatch(s -> s.contains("ERROR")), logs.toString());
+
+        // --- fallback when the Burp build cannot register settings panels
+        Fixture fb = new Fixture(true);
+        new IntegratedTerminalExtension().initialize(fb.api);
+        Thread.sleep(800);
+        boolean loaded = "Integrated Terminal".equals(fb.tabTitle.get()) && fb.settingsPanel.get() == null;
+        SwingUtilities.invokeLater(() -> findButton(fb.tab.get(), "Settings").doClick());
+        boolean dialog = waitForShowingDialog("Terminal settings", 5000);
+        disposeDialogs();
+        R.check("C11", "If settings-panel registration fails the extension still loads and Settings opens the built-in dialog instead",
+                loaded && dialog && fb.openSettingsCalls.get() == 0 && fb.logs.stream().anyMatch(s -> s.contains("Could not register the settings panel")),
+                "loaded=" + loaded + " dialog=" + dialog);
+        fb.unload();
+        Thread.sleep(500);
     }
+
+    static Object uncheckedGet(java.lang.reflect.Field f, Object o) { try { return f.get(o); } catch (IllegalAccessException e) { throw new IllegalStateException(e); } }
 
     static List<String> itThreads() {
         List<String> l = new ArrayList<>();
@@ -422,8 +631,16 @@ public final class SelfTest {
         System.gc(); long memAfter = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
         R.check("D7", "60 MB output flood: UI/session stay responsive and scrollback stays bounded (limit 1000)", responsive && lines < 1200, "time=" + ms + "ms lines=" + lines + " heapDelta=" + ((memAfter - memBefore) >> 20) + "MB");
 
-        script("fuzz.sh", "head -c 300000 /dev/urandom\nstty sane\necho fuzz_done\n");
+        script("fuzz.sh", "head -c 300000 /dev/urandom\nprintf '\\033c\\033(B\\017'\nstty sane\necho fuzz_done\n");
         runScript(s, "fuzz.sh", "fuzz_done", 30000, "D8", "random bytes");
+        // an endless unterminated OSC string from a real shell: memory must stay flat and a reset (ESC c) must recover the display
+        script("oscflood.sh", "printf '\\033]0;'\nyes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | head -c 80000000\nprintf '\\033c\\033(B\\017'\necho osc_recovered_$((1+1))\n");
+        long heapBeforeOsc = PerfTest.heapMb();
+        runScript(s, "oscflood.sh", "osc_recovered_2", 60000, "D31", "OSC flood");
+        long heapAfterOsc = PerfTest.heapMb();
+        type("echo afterosc_$((3+4))\n");
+        R.check("D31", "A real shell streaming 80 MB inside an unterminated OSC string: heap stays bounded and ESC c (reset) brings the display back",
+                waitText(s, "afterosc_7", 1, 15000) && heapAfterOsc - heapBeforeOsc < 64, "heap " + heapBeforeOsc + " -> " + heapAfterOsc + " MB");
         type("echo afterfuzz\n");
         R.check("D8", "300 KB of random binary output does not break the emulator", waitText(s, "afterfuzz", 2, 15000) && s.state() == TerminalSession.State.RUNNING, "");
 
@@ -473,6 +690,163 @@ public final class SelfTest {
         panelAndManagerTests();
         startKillRace();
         dialogScaling();
+        timerVisibility();
+        budgetIntegration();
+        pasteEndToEnd();
+    }
+
+    static boolean repaintTimerRunning(TerminalSession s) throws Exception {
+        java.lang.reflect.Field ef = TerminalSession.class.getDeclaredField("emulator"); ef.setAccessible(true);
+        Object em = ef.get(s);
+        java.lang.reflect.Field wf = em.getClass().getDeclaredField("widget"); wf.setAccessible(true);
+        com.jediterm.terminal.ui.JediTermWidget w = (com.jediterm.terminal.ui.JediTermWidget) wf.get(em);
+        java.lang.reflect.Field tf = com.jediterm.terminal.ui.TerminalPanel.class.getDeclaredField("myRepaintTimer"); tf.setAccessible(true);
+        return ((javax.swing.Timer) tf.get(w.getTerminalPanel())).isRunning();
+    }
+
+    static void sendRaw(TerminalSession s, String text) throws Exception {
+        java.lang.reflect.Field f = TerminalSession.class.getDeclaredField("process"); f.setAccessible(true);
+        com.pty4j.PtyProcess p = (com.pty4j.PtyProcess) f.get(s);
+        p.getOutputStream().write(text.getBytes()); p.getOutputStream().flush();
+    }
+
+    static void timerVisibility() throws Exception {
+        TerminalSettings st = new TerminalSettings();
+        SessionServices svc = services(st);
+        ShellInfo sh = new ShellDetector().detect(st).stream().filter(x -> x.id().equals("bash")).findFirst().orElse(new ShellDetector().detect(st).get(0));
+        TerminalSession[] h = new TerminalSession[1]; JFrame[] f = new JFrame[1];
+        SwingUtilities.invokeAndWait(() -> { h[0] = new TerminalSession(svc, sh, false, "vis"); f[0] = new JFrame("vis"); f[0].add(h[0].view()); f[0].setSize(900, 500); f[0].setVisible(true); h[0].start(); });
+        long end = System.currentTimeMillis() + 8000; while (h[0].state() != TerminalSession.State.RUNNING && System.currentTimeMillis() < end) Thread.sleep(100);
+        Thread.sleep(800);
+        boolean shownRunning = repaintTimerRunning(h[0]);
+        SwingUtilities.invokeAndWait(() -> f[0].setVisible(false));
+        Thread.sleep(400);
+        boolean hiddenRunning = repaintTimerRunning(h[0]);
+        sendRaw(h[0], "echo hidden_marker_xyz\n");
+        boolean captured = waitText(h[0], "hidden_marker_xyz", 2, 6000);
+        SwingUtilities.invokeAndWait(() -> f[0].setVisible(true));
+        Thread.sleep(600);
+        boolean resumed = repaintTimerRunning(h[0]);
+        R.check("D26", "Repaint/blink timer runs while the terminal is visible, is paused while hidden, and resumes when shown again",
+                shownRunning && !hiddenRunning && resumed, "visible=" + shownRunning + " hidden=" + hiddenRunning + " reshown=" + resumed);
+        R.check("D27", "Output that arrives while the terminal is hidden is still captured by the emulator", captured, "");
+        SwingUtilities.invokeAndWait(() -> { h[0].close(); f[0].dispose(); });
+        svc.processes().shutdown(); svc.scheduler().shutdownNow();
+    }
+
+    static boolean clickDialogButton(String text, long ms) throws Exception {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            for (java.awt.Window w : java.awt.Window.getWindows()) {
+                if (w instanceof javax.swing.JDialog && w.isShowing()) {
+                    AbstractButton b = findButton(w, text);
+                    if (b != null) { SwingUtilities.invokeAndWait(b::doClick); return true; }
+                }
+            }
+            Thread.sleep(80);
+        }
+        return false;
+    }
+
+    static void pasteEndToEnd() throws Exception {
+        TerminalSettings st = new TerminalSettings();
+        SessionServices svc = services(st);
+        ShellInfo sh = new ShellDetector().detect(st).stream().filter(x -> x.id().equals("bash")).findFirst().orElse(new ShellDetector().detect(st).get(0));
+        TerminalSession[] h = new TerminalSession[1]; JFrame[] f = new JFrame[1];
+        SwingUtilities.invokeAndWait(() -> { h[0] = new TerminalSession(svc, sh, false, "paste"); f[0] = new JFrame("paste"); f[0].add(h[0].view()); f[0].setSize(1000, 600); f[0].setLocation(40, 40); f[0].setVisible(true); h[0].start(); });
+        long end = System.currentTimeMillis() + 8000; while (h[0].state() != TerminalSession.State.RUNNING && System.currentTimeMillis() < end) Thread.sleep(100);
+        Thread.sleep(800);
+        Point p = f[0].getLocationOnScreen(); robot.mouseMove(p.x + 400, p.y + 300); robot.mousePress(InputEvent.BUTTON1_DOWN_MASK); robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection("echo e2epaste_one\necho e2epaste_two"), null);
+
+        // Cancelling must not leak the key press to the program: run `cat -v` (shows control characters as ^X) and cancel a paste
+        type("cat -v\n"); Thread.sleep(600);
+        boolean[] strayCancel = new boolean[1];
+        Thread ts = new Thread(() -> { try { strayCancel[0] = clickDialogButton("Cancel", 8000); } catch (Exception ignored) { } }); ts.start();
+        robot.keyPress(KeyEvent.VK_CONTROL); robot.keyPress(KeyEvent.VK_SHIFT); robot.keyPress(KeyEvent.VK_V); robot.keyRelease(KeyEvent.VK_V); robot.keyRelease(KeyEvent.VK_SHIFT); robot.keyRelease(KeyEvent.VK_CONTROL);
+        ts.join(); Thread.sleep(500);
+        type("strayprobe\n"); Thread.sleep(500);
+        robot.keyPress(KeyEvent.VK_CONTROL); robot.keyPress(KeyEvent.VK_C); robot.keyRelease(KeyEvent.VK_C); robot.keyRelease(KeyEvent.VK_CONTROL);
+        Thread.sleep(600);
+        String afterCat = onEdt(h[0]::exportText);
+        boolean noStrayKey = strayCancel[0] && afterCat.contains("strayprobe") && !afterCat.contains("^V");
+        R.check("D29a", "Cancelling the paste warning leaks no key press (no ^V) to the running program, and only ONE warning is shown for one paste", noStrayKey, "cancelDialog=" + strayCancel[0] + " containsCaretV=" + afterCat.contains("^V"));
+
+        boolean[] clickedCancel = new boolean[1];
+        Thread t1 = new Thread(() -> { try { clickedCancel[0] = clickDialogButton("Cancel", 8000); } catch (Exception ignored) { } }); t1.start();
+        robot.keyPress(KeyEvent.VK_CONTROL); robot.keyPress(KeyEvent.VK_SHIFT); robot.keyPress(KeyEvent.VK_V); robot.keyRelease(KeyEvent.VK_V); robot.keyRelease(KeyEvent.VK_SHIFT); robot.keyRelease(KeyEvent.VK_CONTROL);
+        t1.join(); Thread.sleep(1200);
+        boolean nothingTyped = !onEdt(h[0]::exportText).contains("e2epaste_one");
+        String focusAfter = onEdt(() -> String.valueOf(java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner() == null ? "null"
+                : java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner().getClass().getSimpleName()));
+        R.info("D29b", "Focus owner right after the paste dialog was cancelled (no window manager under Xvfb)", focusAfter);
+        robot.mouseMove(p.x + 400, p.y + 300); robot.mousePress(InputEvent.BUTTON1_DOWN_MASK); robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
+        Thread.sleep(300);
+
+        boolean[] clickedPaste = new boolean[1];
+        Thread t2 = new Thread(() -> { try { clickedPaste[0] = clickDialogButton("Paste", 8000); } catch (Exception ignored) { } }); t2.start();
+        robot.keyPress(KeyEvent.VK_CONTROL); robot.keyPress(KeyEvent.VK_SHIFT); robot.keyPress(KeyEvent.VK_V); robot.keyRelease(KeyEvent.VK_V); robot.keyRelease(KeyEvent.VK_SHIFT); robot.keyRelease(KeyEvent.VK_CONTROL);
+        t2.join();
+        // bash enables bracketed paste, so the pasted lines wait at the prompt until Enter is pressed
+        boolean landed = waitText(h[0], "e2epaste_two", 1, 6000) && waitText(h[0], "e2epaste_one", 1, 2000);
+        boolean notYetRun = onEdt(h[0]::exportText).split("e2epaste_two", -1).length - 1 == 1;
+        String focusBeforeEnter = onEdt(() -> String.valueOf(java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner() == null ? "null"
+                : java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner().getClass().getSimpleName()));
+        type("\n");
+        boolean executed = waitText(h[0], "e2epaste_two", 2, 6000);
+        if (!executed) { String tail = onEdt(h[0]::exportText); R.info("D29c", "Debug: focus before Enter=" + focusBeforeEnter, tail.substring(Math.max(0, tail.length() - 400)).replace("\n", " | ")); }
+        R.check("D29", "Real Ctrl+Shift+V on a multi-line clipboard: confirmation appears; Cancel types nothing; Paste delivers the text (bracketed paste holds it until Enter), which then runs",
+                clickedCancel[0] && nothingTyped && clickedPaste[0] && landed && notYetRun && executed,
+                "dialog1=" + clickedCancel[0] + " nothingTyped=" + nothingTyped + " dialog2=" + clickedPaste[0] + " landed=" + landed + " heldUntilEnter=" + notYetRun + " executed=" + executed);
+
+        // The context menu probes the clipboard to enable "Paste". That must NOT show the warning, but pasting from the menu must.
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection("echo menu_one\necho menu_two"), null);
+        java.lang.reflect.Field ef = TerminalSession.class.getDeclaredField("emulator"); ef.setAccessible(true);
+        Object em = ef.get(h[0]);
+        java.lang.reflect.Field wf = em.getClass().getDeclaredField("widget"); wf.setAccessible(true);
+        com.jediterm.terminal.ui.TerminalPanel tp = ((com.jediterm.terminal.ui.JediTermWidget) wf.get(em)).getTerminalPanel();
+        java.lang.reflect.Method cpm = com.jediterm.terminal.ui.TerminalPanel.class.getDeclaredMethod("createPopupMenu", com.jediterm.terminal.ui.TerminalActionProvider.class);
+        cpm.setAccessible(true);
+        javax.swing.JPopupMenu[] menu = new javax.swing.JPopupMenu[1]; boolean[] built = new boolean[1];
+        SwingUtilities.invokeLater(() -> { try { menu[0] = (javax.swing.JPopupMenu) cpm.invoke(tp, tp); } catch (Exception ex) { throw new IllegalStateException(ex); } built[0] = true; });
+        long mend = System.currentTimeMillis() + 4000; while (!built[0] && System.currentTimeMillis() < mend) Thread.sleep(50);
+        boolean dialogDuringMenu = false; for (java.awt.Window w : java.awt.Window.getWindows()) if (w instanceof javax.swing.JDialog && w.isShowing()) dialogDuringMenu = true;
+        javax.swing.JMenuItem pasteItem = null;
+        if (menu[0] != null) for (Component c : menu[0].getComponents()) if (c instanceof javax.swing.JMenuItem && "Paste".equals(((javax.swing.JMenuItem) c).getText())) pasteItem = (javax.swing.JMenuItem) c;
+        boolean enabled = pasteItem != null && pasteItem.isEnabled();
+        boolean[] cancelled = new boolean[1];
+        if (pasteItem != null) {
+            final javax.swing.JMenuItem item = pasteItem;
+            Thread t3 = new Thread(() -> { try { cancelled[0] = clickDialogButton("Cancel", 8000); } catch (Exception ignored) { } }); t3.start();
+            SwingUtilities.invokeLater(item::doClick);
+            t3.join(); Thread.sleep(800);
+        }
+        boolean menuPasteBlocked = !onEdt(h[0]::exportText).contains("menu_one");
+        R.check("D30", "Building the context menu (clipboard probe) shows no dialog and keeps Paste enabled; choosing Paste from the menu does show the warning, and Cancel types nothing",
+                built[0] && !dialogDuringMenu && enabled && cancelled[0] && menuPasteBlocked,
+                "built=" + built[0] + " dialogDuringMenu=" + dialogDuringMenu + " pasteEnabled=" + enabled + " warningOnMenuPaste=" + cancelled[0] + " nothingTyped=" + menuPasteBlocked);
+        SwingUtilities.invokeAndWait(() -> { h[0].close(); f[0].dispose(); });
+        svc.processes().shutdown(); svc.scheduler().shutdownNow();
+    }
+
+    static void budgetIntegration() throws Exception {
+        TerminalSettings st = new TerminalSettings(); st.scrollback = 200_000;
+        SessionServices svc = services(st);
+        ShellInfo sh = new ShellDetector().detect(st).stream().filter(x -> x.id().equals("bash")).findFirst().orElse(new ShellDetector().detect(st).get(0));
+        TerminalSession[] h = new TerminalSession[3];
+        SwingUtilities.invokeAndWait(() -> { for (int i = 0; i < 3; i++) { h[i] = new TerminalSession(svc, sh, false, "b" + i); h[i].start(); } });
+        Thread.sleep(2500);
+        int a = h[0].scrollbackLines(), b = h[1].scrollbackLines(), c = h[2].scrollbackLines();
+        SwingUtilities.invokeAndWait(h[0]::close);
+        Thread.sleep(300);
+        TerminalSession[] again = new TerminalSession[1];
+        SwingUtilities.invokeAndWait(() -> { again[0] = new TerminalSession(svc, sh, false, "b3"); again[0].start(); });
+        Thread.sleep(1500);
+        R.check("D28", "Three tabs asking for 200,000 lines share the 300,000-line budget (200k / 100k / 1k), flag the limit, and closing a tab frees its share",
+                a == 200_000 && b == 100_000 && c == 1_000 && h[1].isScrollbackLimited() && !h[0].isScrollbackLimited() && again[0].scrollbackLines() >= 190_000,
+                a + "/" + b + "/" + c + " after-close=" + again[0].scrollbackLines());
+        SwingUtilities.invokeAndWait(() -> { h[1].close(); h[2].close(); again[0].close(); });
+        svc.processes().shutdown(); svc.scheduler().shutdownNow();
     }
 
     static void dialogScaling() throws Exception {
@@ -493,7 +867,7 @@ public final class SelfTest {
                 fr[0].remove(owner);
             });
         }
-        boolean grows = widths[0] <= widths[1] && widths[1] <= widths[2] && widths[2] > widths[0];
+        boolean grows = widths[1] >= widths[0] - 12 && widths[2] > widths[1] && widths[2] > widths[0]; // +/-12 px: a window manager may resize the test frame slightly
         boolean inWindow = widths[2] <= 1400 * 0.9;
         boolean inEm = true; for (int i = 0; i < 3; i++) inEm &= widths[i] >= 36 * ems[i] - 2 && widths[i] <= 62 * ems[i] + 2;
         R.check("D24", "Dialog text width follows the font size (36-62 character widths) and stays inside the window; text is fully shown",

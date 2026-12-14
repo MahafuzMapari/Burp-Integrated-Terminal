@@ -29,7 +29,7 @@ Ended/failed sessions show a bottom bar with exit status, *Restart* and *Close t
 Dark/Light/Auto (follows Burp). Palette: background, foreground, cursor, selection, find colours, 16 ANSI colours (light palette darkened for contrast), xterm 256-colour cube. Custom background/text hex override. Badges use fixed red outside the emulator so output cannot mimic them.
 
 ## Settings
-Appearance, Shell, Shortcuts tabs; validation with plain error messages; *Restore defaults*; custom shell requires a warning confirmation.
+Lives in Burp's native settings window as the *Integrated Terminal* panel (Appearance, Shell, Shortcuts tabs; **Apply** and *Restore defaults*; plain-language validation; custom shell needs a warning confirmation). The toolbar **Settings** button opens that window. A built-in dialog hosting the same form is used only if Burp cannot register a panel.
 
 ## Accessibility
 Everything reachable by keyboard; tooltips and accessible names on controls; state not conveyed by colour alone; configurable font size. **Not verified with a screen reader.**

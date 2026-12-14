@@ -18,7 +18,7 @@ Java 21 (`--release 21`), Montoya API 2026.7 (compile-only), Swing, pty4j 0.14.0
 | Added classes | `SessionServices`, `GuardedPtyConnector`, `ConfirmingCopyPasteHandler`, `SessionOptionsDialog`, `SettingsDialog`, `TerminalTabComponent`, `PrivilegeLevel`, `ShellKind/ShellInfo`, `TerminalSettings` | structure |
 
 ## Packages
-`utils` (OsUtil, LoggingManager, Diagnostics, JnaBootstrap, Dialogs) · `config` (TerminalSettings, ConfigurationManager) · `theme` (ThemeManager) · `shell` (ShellDetector, ShellInfo, ShellKind) · `security` (SecurityPolicy) · `privilege` (PrivilegeManager, PrivilegeLevel) · `process` (ProcessManager) · `terminal` (TerminalSession, TerminalTabManager, TerminalEmulator, GuardedPtyConnector, ConfirmingCopyPasteHandler, SessionServices) · `ui` (TerminalPanel, TerminalTabComponent, SettingsDialog, SessionOptionsDialog).
+`utils` (OsUtil, LoggingManager, Diagnostics, JnaBootstrap, Dialogs) · `config` (TerminalSettings, ConfigurationManager) · `theme` (ThemeManager) · `shell` (ShellDetector, ShellInfo, ShellKind) · `security` (SecurityPolicy) · `privilege` (PrivilegeManager, PrivilegeLevel) · `process` (ProcessManager) · `terminal` (TerminalSession, TerminalTabManager, TerminalEmulator, GuardedPtyConnector, ConfirmingCopyPasteHandler, SessionServices) · `ui` (TerminalPanel, TerminalTabComponent, SettingsForm, TerminalSettingsPanel, SettingsDialog [fallback only], SessionOptionsDialog). Also: `terminal.OutputGuard` + `GuardingTtyConnector` (bounded control strings), `utils.Unloader`, `utils.SafeFiles`, `utils.Dialogs`, `utils.JnaBootstrap`, `utils.Diagnostics`.
 
 ## Threads
 EDT: all Swing and all session state changes. Per-session JediTerm emulator thread reads the PTY. `IT-scheduler-*` (2 daemon threads): session start, 1 s status polling (child processes, Linux cwd, root-descendant check), interrupt delivery. `IT-process-*` (daemon cached pool): waitFor, process-tree kills, UAC launcher. A JVM shutdown hook kills remaining trees. Unload: panel disposes key dispatcher → manager closes sessions → `ProcessManager.shutdown()` kills in parallel, waits ≤6 s for queued kills, stops pools.
@@ -31,3 +31,9 @@ Keystroke/paste → JediTerm → `GuardedPtyConnector` → PTY. PTY output → J
 
 ## Dependency provenance
 See THIRD_PARTY_NOTICES.md. pom.xml is unverified documentation only.
+
+## Settings integration
+`SettingsForm` is registered with Burp via `registerSettingsPanel` (`TerminalSettingsPanel.uiComponent()`); the toolbar Settings button calls `openSettingsWindow()`. If registration or opening fails, the same form is shown in `SettingsDialog`. Saves go through `ConfigurationManager` (Burp preferences) and notify listeners, so `TerminalPanel` re-applies theme/font/shortcuts to open sessions.
+
+## Paste path
+Keystroke/menu paste -> JediTerm Paste action. Its enabled-state is overridden to `clipboardHasText()` (no content read, no dialog). The action reads the clipboard through `ConfirmingCopyPasteHandler.getContents`, which sanitises the text and, for newlines or more than 2,000 characters, shows the confirmation. No flags, no stack inspection.

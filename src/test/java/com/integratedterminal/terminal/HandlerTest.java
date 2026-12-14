@@ -38,9 +38,25 @@ public final class HandlerTest {
         String tooBig = onEdtDismiss(h);
         r.check("P4", "Oversized clipboard (>1,000,000 chars) is refused", tooBig == null, "returned null=" + (tooBig == null));
 
+        setClip("some text");
+        boolean hasText = onEdtBool(h::clipboardHasText);
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new java.awt.datatransfer.Transferable() {
+            @Override public java.awt.datatransfer.DataFlavor[] getTransferDataFlavors() { return new java.awt.datatransfer.DataFlavor[] {java.awt.datatransfer.DataFlavor.imageFlavor}; }
+            @Override public boolean isDataFlavorSupported(java.awt.datatransfer.DataFlavor f) { return f.equals(java.awt.datatransfer.DataFlavor.imageFlavor); }
+            @Override public Object getTransferData(java.awt.datatransfer.DataFlavor f) { return null; }
+        }, null);
+        boolean noTextEnabled = onEdtBool(h::clipboardHasText);
+        r.check("P6", "Paste's enabled-state check reports whether the clipboard holds text, without reading it or showing any dialog", hasText && !noTextEnabled, "text=" + hasText + " imageOnly=" + noTextEnabled);
+
         setClip("a\u202Eb\u0007c");
         String hidden = onEdt(() -> h.getContents(false));
         r.check("P5", "Bidi override and BEL characters are removed from pasted text", "abc".equals(hidden), String.valueOf(hidden));
+    }
+
+    private static boolean onEdtBool(java.util.function.BooleanSupplier b) throws Exception {
+        boolean[] out = new boolean[1];
+        SwingUtilities.invokeAndWait(() -> out[0] = b.getAsBoolean());
+        return out[0];
     }
 
     private static void setClip(String s) {

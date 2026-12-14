@@ -39,9 +39,9 @@ It is a *real* terminal (a pseudo-terminal plus an xterm-compatible emulator), n
 
 | Platform | Status |
 |---|---|
-| **Linux** | ✅ Confirmed working in real Burp (tester report), plus 74 automated checks |
+| **Linux** | ✅ Confirmed working in real Burp (tester report), plus 101 automated checks |
 | **macOS (Apple Silicon)** | ✅ Confirmed working in real Burp (tester report) |
-| **Windows 10/11** | ⚠️ Built to work (ConPTY via pty4j) but the elevated cmd or power-shell open's in a separate window|
+| **Windows 10/11** | ⚠️ **Untested.** Built to work (ConPTY via pty4j) but never run on Windows |
 | **Elevated sessions** | Linux/macOS via `sudo` in the tab; Windows 11 24H2+ via Inline `sudo` (untested); otherwise a separate UAC window |
 
 Screenshots were taken with the default Java look-and-feel, not inside Burp, so Burp's own styling will differ slightly.
@@ -74,7 +74,7 @@ Type straight into the terminal area. There is no separate command box, because 
 | **Kill** | Force-ends the shell and all its child processes, after a confirmation |
 | **Search** | Opens the find bar for the tab's output |
 | **Export…** | Saves the output to a text file after warning you it may contain secrets |
-| **Settings** | Theme, font, colours, cursor, scrollback, default shell and folder, environment mode, custom shell, shortcuts |
+| **Settings** | Opens Burp's settings window. The Integrated Terminal panel there holds theme, font, colours, cursor, scrollback, default shell and folder, environment mode, custom shell and shortcuts (search "terminal"). Press **Apply** to save; open terminals update immediately |
 
 ### Tabs
 
@@ -94,7 +94,7 @@ Type straight into the terminal area. There is no separate command box, because 
 | Search | `Ctrl+Shift+F` (macOS `Cmd+F`) |
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` (macOS `Cmd+C` / `Cmd+V`) |
 
-Plain `Ctrl+C`, `Ctrl+L`, `Ctrl+F` and friends always go to your shell. Shortcuts are editable in **Settings → Shortcuts**.
+Plain `Ctrl+C`, `Ctrl+L`, `Ctrl+F` and friends always go to your shell. Shortcuts are editable in the Integrated Terminal settings panel (Shortcuts tab).
 
 ### Elevated sessions
 
@@ -111,11 +111,21 @@ A terminal in a security tool is security-sensitive, so the design is defensive:
 
 - Input reaches a shell only from your keystrokes, a confirmed paste, or the **Interrupt** button. There is no API to run a command from Burp traffic, other extensions or the network.
 - Shells are launched from an argument array (no `sh -c "<string>"`), using validated absolute executable paths.
+- Elevated sessions only start shells that ordinary users cannot modify (system locations), and export never overwrites silently or follows symlinks.
 - Child shells do not inherit JVM and preload variables (`JAVA_TOOL_OPTIONS`, `LD_PRELOAD` and similar). An allowlist-only environment mode is available.
-- Terminal output is treated as untrusted: no clipboard writes (OSC 52), no title changes, no hyperlinks, fixed-string terminal replies.
+- Terminal output is treated as untrusted: no clipboard writes (OSC 52), no title changes, no hyperlinks, fixed-string terminal replies, and control strings are length-capped so hostile output cannot exhaust Burp's memory or blind a tab.
 - No listener is created, no remote shell, and no terminal content is logged or persisted. Exports are explicit and written owner-only on Linux and macOS.
 
 **Residual risks** (full detail in [SECURITY.md](SECURITY.md)): other Burp extensions share Burp's JVM and are not isolated from this one; a process that detaches itself (`setsid`) before a Kill survives it; bundled dependencies are GitHub snapshots, not Maven Central releases, and no vulnerability scan has been run.
+
+## Performance
+
+Measured on a small 1-vCPU Linux machine (not inside Burp, not on Windows/macOS; see [PERFORMANCE.md](PERFORMANCE.md)):
+
+- **Not in use costs almost nothing:** 16 open idle tabs while you are on another Burp tab use about **0.3 %** of one core. Hidden terminals pause their repaint timers.
+- **Heavy output** keeps the UI responsive (UI-thread delays of about 1 to 6 ms at the 99th percentile while four tabs flood output).
+- **Memory is bounded:** about 0.7 MB per 1,000 scrollback lines per tab, and all tabs share a 300,000-line budget (about 210 MB worst case).
+- No leaks after 40 open/close cycles; shutdown takes about 90 ms and leaves no processes behind.
 
 ## Known limitations
 
@@ -143,7 +153,7 @@ Linux, with a full (non-headless) JDK 21 and `xvfb`:
 bash run-tests.sh
 ```
 
-74 automated checks cover security policy, real PTY processes and process-tree cleanup, a stubbed-API load simulation, live GUI sessions with real key events, malicious-output handling, paste protection, dialog sizing and the Burp JNA scenario. A reference run is in [`docs/test-output-linux.txt`](docs/test-output-linux.txt). What is *not* covered, and a manual checklist for Windows and Burp, is in [TESTING.md](TESTING.md).
+101 automated checks cover security policy, real PTY processes and process-tree cleanup, a stubbed-API load simulation, live GUI sessions with real key events, malicious-output handling, paste protection, dialog sizing and the Burp JNA scenario. A reference run is in [`docs/test-output-linux.txt`](docs/test-output-linux.txt). What is *not* covered, and a manual checklist for Windows and Burp, is in [TESTING.md](TESTING.md).
 
 ## Project layout
 
@@ -167,7 +177,9 @@ docs/            screenshots and reference test output
 | Document | Contents |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Design and decisions |
-| [SECURITY.md](SECURITY.md) | Threat model, controls, residual risks |
+| [SECURITY.md](SECURITY.md) | Threat model, controls, security review log, residual risks |
+| [REVIEW_RESPONSE.md](REVIEW_RESPONSE.md) | Response to review requests and what was found |
+| [PERFORMANCE.md](PERFORMANCE.md) | CPU, memory, UI-responsiveness and leak measurements |
 | [TESTING.md](TESTING.md) | Results, failures found, what is unverified |
 | [DESIGN.md](DESIGN.md) | UI/UX decisions |
 | [FEASIBILITY.md](FEASIBILITY.md) | Technology evaluation |

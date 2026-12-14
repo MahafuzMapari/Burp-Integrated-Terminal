@@ -10,4 +10,10 @@ import java.util.concurrent.ScheduledExecutorService;
 
 /** Shared collaborators handed to every session. Holds no session state. */
 public record SessionServices(ProcessManager processes, PrivilegeManager privileges, ThemeManager themes,
-                              ConfigurationManager config, LoggingManager log, ScheduledExecutorService scheduler) { }
+                              ConfigurationManager config, LoggingManager log, ScheduledExecutorService scheduler,
+                              ScrollbackBudget scrollback) {
+    public SessionServices(ProcessManager processes, PrivilegeManager privileges, ThemeManager themes,
+                           ConfigurationManager config, LoggingManager log, ScheduledExecutorService scheduler) {
+        this(processes, privileges, themes, config, log, scheduler, new ScrollbackBudget());
+    }
+}

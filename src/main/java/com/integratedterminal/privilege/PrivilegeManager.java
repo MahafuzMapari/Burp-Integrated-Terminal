@@ -64,6 +64,15 @@ public final class PrivilegeManager {
             return new ElevationPlan(Mode.ALREADY_ELEVATED, List.of(),
                     "Burp Suite is already running with elevated privileges, so every terminal session is already elevated.");
         }
+        Optional<String> untrusted = OsUtil.isWindows()
+                ? com.integratedterminal.security.SecurityPolicy.validateForElevationWindows(shell.executable().toString(),
+                        com.integratedterminal.security.SecurityPolicy.windowsTrustedRoots())
+                : com.integratedterminal.security.SecurityPolicy.validateForElevationUnix(shell.executable());
+        if (untrusted.isPresent()) {
+            return new ElevationPlan(Mode.UNAVAILABLE, List.of(),
+                    "For safety, administrator/root sessions only start shells that ordinary users cannot modify (system locations). "
+                  + untrusted.get() + " Choose a system shell from the list (for example Bash, Zsh or System default), or open this shell without elevation.");
+        }
         if (OsUtil.isWindows()) {
             String sysRoot = System.getenv("SystemRoot") == null ? "C:\\Windows" : System.getenv("SystemRoot");
             Path sudoExe = Path.of(sysRoot, "System32", "sudo.exe");

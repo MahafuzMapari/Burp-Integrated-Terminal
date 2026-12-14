@@ -4,6 +4,8 @@ import burp.api.montoya.persistence.Preferences;
 import com.integratedterminal.security.SecurityPolicy;
 
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -16,6 +18,7 @@ public final class ConfigurationManager {
 
     private final Preferences prefs; // may be null (unit tests): then settings stay in memory
     private volatile TerminalSettings current = new TerminalSettings();
+    private final java.util.List<Consumer<TerminalSettings>> listeners = new CopyOnWriteArrayList<>();
 
     public ConfigurationManager(Preferences prefs) {
         this.prefs = prefs;
@@ -24,10 +27,21 @@ public final class ConfigurationManager {
 
     public TerminalSettings get() { return current.copy(); }
 
+    /** Listeners are called (on the saving thread) with a copy of the new settings after every save. */
+    public void addListener(Consumer<TerminalSettings> l) { listeners.add(l); }
+
+    public void removeListener(Consumer<TerminalSettings> l) { listeners.remove(l); }
+
     public void save(TerminalSettings s) {
         TerminalSettings v = sanitize(s);
         current = v;
-        if (prefs == null) return;
+        if (prefs != null) persist(v);
+        for (Consumer<TerminalSettings> l : listeners) {
+            try { l.accept(v.copy()); } catch (RuntimeException ignored) { /* a faulty listener must not break saving */ }
+        }
+    }
+
+    private void persist(TerminalSettings v) {
         prefs.setString(P + "theme", v.theme.name());
         prefs.setString(P + "fontFamily", v.fontFamily);
         prefs.setInteger(P + "fontSize", v.fontSize);

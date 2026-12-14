@@ -1,0 +1,42 @@
+# Performance run, final build (1 vCPU Linux sandbox, Xvfb + openbox, JDK 21, -Xmx1g)
+## Idle cost (JVM with UI loaded; shells idle at a prompt; each measurement = 15 s)
+| Open started tabs | Process CPU (% of ONE core) | Heap after GC (MB) | JVM threads | Open fds |
+|---|---|---|---|---|
+| 0 (default tab not started) | 0.27 | 4 | 11 | 33 |
+| 1 | 1.87 | 5 | 20 | 36 |
+| 4 | 1.73 | 5 | 32 | 45 |
+| 8 | 1.20 | 5 | 48 | 57 |
+| 16 | 1.13 | 6 | 79 | 81 |
+(running sessions at the 16-tab measurement: 16)
+| 16 tabs open, but user is on ANOTHER Burp tab | 0.33 | 6 | 79 | 81 |
+
+## Heavy output: 4 tabs run `yes` continuously for 20 s (only the selected tab is visible)
+UI-thread (EDT) responsiveness while idle: p50=0.1ms p99=1.0ms max=4.3ms (n=248)
+Process CPU while flooding: 95.8% of one core
+UI-thread (EDT) responsiveness while flooding: p50=0.1ms p99=6.1ms max=110.6ms (n=610)
+CPU 6 s after stopping the floods: 1.00%
+
+## Status-poller cost (runs once per second per started tab)
+hasChildProcesses() with 479 processes on the machine: 0.01 ms per call (x 16 tabs per second at 16 tabs = 0.2 ms/s)
+
+## Shutdown with 16 running tabs
+mgr.shutdown(): 198 ms; shells left: 1
+Panel + tab-manager construction (EDT, includes shell detection): 435 ms
+
+# Scrollback memory (60 MB of 64-char lines through one tab, 140-column window)
+| Scrollback lines | Heap before MB | Heap after MB | Growth MB | ~bytes/line |
+|---|---|---|---|---|
+| 1,000 | 5 | 5 | 0 | 0 |
+| 10,000 | 5 | 11 | 6 | 629 |
+| 50,000 | 5 | 38 | 33 | 692 |
+| 200,000 | 5 | 142 | 137 | 718 |
+
+# Open/close churn
+## Open/close churn: 40 cycles of create tab, start shell, close tab
+| Metric | Before | After 40 cycles |
+|---|---|---|
+| Heap after GC (MB) | 5 | 4 |
+| JVM threads | 18 | 18 |
+| Open file descriptors | 33 | 33 |
+| Child processes | 0 | 0 |
+[PASS] no measurable leak (heap +<15 MB, threads +<=2, fds +<=3, no stray processes)

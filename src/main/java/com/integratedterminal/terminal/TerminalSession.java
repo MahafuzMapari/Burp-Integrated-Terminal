@@ -68,8 +68,13 @@ public final class TerminalSession {
     private final JButton copyDetails = new JButton("Copy details");
 
     private TerminalEmulator emulator;      // EDT only
+    private int scrollbackGranted;          // EDT only: lines reserved in the shared budget
+    private int scrollbackRequested;        // EDT only
     private PtyProcess process;             // EDT only
     private ScheduledFuture<?> poller;      // EDT only
+    private volatile boolean shown;         // this tab is on screen
+    private volatile boolean panelShown;    // the extension's tab (parent of this view) is on screen
+    private int pollTick;                   // scheduler thread only
     private boolean userStopped;            // EDT only
 
     public TerminalSession(SessionServices svc, ShellInfo shell, boolean elevated, String name) {
@@ -148,7 +153,11 @@ public final class TerminalSession {
         exitCode = null;
         failure = "";
         disposeEmulator();
-        emulator = new TerminalEmulator(s, svc.themes());
+        scrollbackRequested = s.scrollback;
+        scrollbackGranted = svc.scrollback().acquire(s.scrollback);
+        TerminalSettings effective = s.copy();
+        effective.scrollback = scrollbackGranted;
+        emulator = new TerminalEmulator(effective, svc.themes());
         cards.add(emulator.component(), CARD_TERM);
         banner.setVisible(false);
         copyDetails.setVisible(false);
@@ -189,12 +198,25 @@ public final class TerminalSession {
         ((CardLayout) cards.getLayout()).show(cards, CARD_TERM);
         setState(State.RUNNING);
         em.focus();
-        svc.processes().awaitExit(id, p).thenAccept(code -> SwingUtilities.invokeLater(() -> onExit(p, code)));
+        svc.processes().awaitExit(id, p).whenComplete((code, t) -> SwingUtilities.invokeLater(() -> onExit(p, code != null ? code : -1)));
         poller = svc.scheduler().scheduleWithFixedDelay(() -> poll(p), 700, 1000, TimeUnit.MILLISECONDS);
     }
 
     /** Runs on the scheduler thread; only reads process state, then posts results to the EDT. */
     private void poll(PtyProcess p) {
+        // scheduleWithFixedDelay silently cancels all future runs if one run throws, so a failure must never escape.
+        try {
+            pollOnce(p);
+        } catch (Throwable t) {
+            svc.log().debug("Status poll failed: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void pollOnce(PtyProcess p) {
+        // Cadence: visible tab every second; other tabs of a visible extension every 4 s; everything every 15 s while the
+        // user is working in another Burp tab. Keeps background cost near zero without a stale-looking UI.
+        int every = shown ? 1 : (panelShown ? 4 : 15);
+        if ((pollTick++ % every) != 0) return;
         boolean nowBusy = svc.processes().hasChildProcesses(p);
         String cwd = readLinuxCwd(p.pid());
         boolean verified = elevated && privilege == PrivilegeLevel.ELEVATED_REQUESTED
@@ -280,7 +302,18 @@ public final class TerminalSession {
 
     public String exportText() { return emulator == null ? "" : emulator.exportText(); }
 
-    public void applySettings(TerminalSettings s) { if (emulator != null) emulator.applySettings(s); }
+    public void applySettings(TerminalSettings s) {
+        if (emulator == null) return;
+        TerminalSettings effective = s.copy();
+        if (scrollbackGranted > 0) effective.scrollback = scrollbackGranted; // the buffer size is fixed at creation
+        emulator.applySettings(effective);
+    }
+
+    /** Lines of scrollback this tab actually received (0 before it has started). */
+    public int scrollbackLines() { return scrollbackGranted; }
+
+    /** True when the shared memory budget gave this tab fewer lines than the setting asks for. */
+    public boolean isScrollbackLimited() { return scrollbackGranted > 0 && scrollbackGranted < scrollbackRequested; }
 
     public void focusTerminal() { if (emulator != null && state == State.RUNNING) emulator.focus(); }
 
@@ -308,6 +341,7 @@ public final class TerminalSession {
     }
 
     private void disposeEmulator() {
+        if (scrollbackGranted > 0) { svc.scrollback().release(scrollbackGranted); scrollbackGranted = 0; }
         if (emulator != null) {
             cards.remove(emulator.component());
             emulator.dispose();
@@ -357,6 +391,18 @@ public final class TerminalSession {
 
         view.add(cards, BorderLayout.CENTER);
         view.add(banner, BorderLayout.SOUTH);
+        view.addHierarchyListener(e -> {
+            if ((e.getChangeFlags() & java.awt.event.HierarchyEvent.SHOWING_CHANGED) == 0) return;
+            boolean was = shown;
+            shown = view.isShowing();
+            java.awt.Container parent = view.getParent();
+            panelShown = parent != null && parent.isShowing();
+            if (shown && !was && state == State.RUNNING && process != null) {
+                final PtyProcess p = process;
+                pollTick = 0;
+                svc.scheduler().execute(() -> poll(p)); // refresh the status immediately when the tab comes into view
+            }
+        });
     }
 
     /** Snapshot for tests/diagnostics: never includes terminal content or environment. */

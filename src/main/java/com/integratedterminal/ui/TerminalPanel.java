@@ -38,11 +38,8 @@ import java.awt.Window;
 import java.awt.event.KeyEvent;
 import java.io.File;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -58,6 +55,8 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
     private final ConfigurationManager config;
     private final ShellDetector detector;
     private final LoggingManager log;
+    private final Runnable settingsOpener;
+    private final java.util.function.Consumer<TerminalSettings> configListener = s -> SwingUtilities.invokeLater(this::onSettingsChanged);
 
     private final JTabbedPane tabs = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
     private final JPanel plusTab = new JPanel();
@@ -75,13 +74,24 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
 
     public TerminalPanel(TerminalTabManager manager, PrivilegeManager privileges, ConfigurationManager config,
                          ShellDetector detector, LoggingManager log) {
+        this(manager, privileges, config, detector, log, null);
+    }
+
+    /**
+     * @param settingsOpener opens Burp's native settings window (where the Integrated Terminal settings panel lives);
+     *                       null (or a failure) falls back to a built-in dialog hosting the same form
+     */
+    public TerminalPanel(TerminalTabManager manager, PrivilegeManager privileges, ConfigurationManager config,
+                         ShellDetector detector, LoggingManager log, Runnable settingsOpener) {
         super(new BorderLayout());
+        this.settingsOpener = settingsOpener;
         this.manager = manager;
         this.privileges = privileges;
         this.config = config;
         this.detector = detector;
         this.log = log;
         manager.addListener(this);
+        config.addListener(configListener);
 
         add(buildTop(), BorderLayout.NORTH);
         center.add(tabs, CARD_TABS);
@@ -134,7 +144,7 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
         bar.addSeparator();
         bar.add(button("Search", "Search the output (Ctrl+Shift+F)", () -> withCurrent(TerminalSession::showSearch)));
         bar.add(button("Export\u2026", "Save the terminal output to a text file", this::exportCurrent));
-        bar.add(button("Settings", "Terminal settings", this::openSettings));
+        bar.add(button("Settings", settingsOpener != null ? "Open Burp's settings window (look for Integrated Terminal)" : "Terminal settings", this::openSettings));
         top.add(bar, BorderLayout.CENTER);
         return top;
     }
@@ -271,33 +281,44 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
         fc.setSelectedFile(new File("terminal-output.txt"));
         if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
         final Path target = fc.getSelectedFile().toPath();
+        boolean overwrite = false;
+        if (java.nio.file.Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            if (!Dialogs.confirm(this, "Replace file?", "Replace the existing file?", target.toString(), "Replace", JOptionPane.WARNING_MESSAGE)) return;
+            overwrite = true;
+        }
+        final boolean replace = overwrite;
         final String text = s.exportText();
         new SwingWorker<Void, Void>() {
             @Override protected Void doInBackground() throws IOException {
-                try {
-                    Files.deleteIfExists(target);
-                    try {
-                        Files.createFile(target, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-                    } catch (UnsupportedOperationException e) {
-                        Files.createFile(target);
-                    }
-                    Files.writeString(target, text, StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING);
-                } catch (IOException e) { throw e; }
+                com.integratedterminal.utils.SafeFiles.writeOwnerOnly(target, text, replace);
                 return null;
             }
             @Override protected void done() {
                 try { get(); } catch (Exception e) {
-                    Dialogs.message(TerminalPanel.this, "Export failed", "The file could not be written.", JOptionPane.ERROR_MESSAGE);
+                    Throwable c = e.getCause() != null ? e.getCause() : e;
+                    Dialogs.message(TerminalPanel.this, "Export failed", "The file could not be written: " + c.getMessage(), JOptionPane.ERROR_MESSAGE);
                 }
             }
         }.execute();
     }
 
+    /** Opens Burp's native settings window; falls back to a dialog hosting the same form if that is not possible. */
     private void openSettings() {
+        if (settingsOpener != null) {
+            try {
+                settingsOpener.run();
+                return;
+            } catch (Throwable t) {
+                log.error("Opening Burp's settings window failed; using the built-in settings dialog", t);
+            }
+        }
         Window w = SwingUtilities.getWindowAncestor(this);
-        TerminalSettings updated = new SettingsDialog(w, config.get(), shells).showDialog();
-        if (updated == null) return;
-        config.save(updated);
+        new SettingsDialog(w, config, () -> detector.detect(config.get())).setVisible(true);
+    }
+
+    /** Called (on the EDT) after settings were saved anywhere: refresh shells, shortcuts and open terminals. */
+    private void onSettingsChanged() {
+        TerminalSettings updated = config.get();
         log.setDebugEnabled(updated.debugLogging);
         reloadShells();
         reloadKeymap();
@@ -428,6 +449,8 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
             case FAILED: sb.append("failed: ").append(s.failure()); break;
             default: sb.append("ended").append(s.exitCode() == null ? "" : " (exit " + s.exitCode() + ")"); break;
         }
+        if (s.isScrollbackLimited()) sb.append("   \u2022   scrollback limited to ").append(String.format("%,d", s.scrollbackLines()))
+                .append(" lines (shared memory budget)");
         status.setText(sb.toString());
         PrivilegeLevel p = s.privilege();
         privBadge.setVisible(p.isElevated());
@@ -462,7 +485,10 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
     }
 
     /** Releases the global key dispatcher (called on extension unload). */
-    public void dispose() { removeNotify(); }
+    public void dispose() {
+        config.removeListener(configListener);
+        removeNotify();
+    }
 
     private boolean dispatch(KeyEvent e) {
         if (e.getID() != KeyEvent.KEY_PRESSED || !isShowing()) return false;

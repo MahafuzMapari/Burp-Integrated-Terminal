@@ -35,9 +35,40 @@ public final class ThemeManager {
         0x666666, 0xcd3131, 0x14a014, 0x8a7d00, 0x0451a5, 0xbc05bc, 0x0598bc, 0x333333 };
 
     private final BooleanSupplier burpIsDark;
-    private volatile Set<String> fontFamilies;
+    /** Enumerating installed fonts can take seconds on systems with many fonts, so it is done once, off the UI thread. */
+    private static final java.util.concurrent.CompletableFuture<Set<String>> FONTS = new java.util.concurrent.CompletableFuture<>();
+    private static volatile boolean prefetchStarted;
 
-    public ThemeManager(BooleanSupplier burpIsDark) { this.burpIsDark = burpIsDark; }
+    public ThemeManager(BooleanSupplier burpIsDark) {
+        this.burpIsDark = burpIsDark;
+        prefetchFonts();
+    }
+
+    /** Starts loading the installed font family names on a background thread (idempotent). */
+    public static synchronized void prefetchFonts() {
+        if (prefetchStarted) return;
+        prefetchStarted = true;
+        Thread t = new Thread(() -> {
+            try {
+                FONTS.complete(new HashSet<>(Arrays.asList(GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames())));
+            } catch (RuntimeException | Error e) {
+                FONTS.complete(new HashSet<>());
+            }
+        }, "IT-fonts");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Sorted installed font families (waits for the background load if it has not finished). */
+    public static String[] allFontFamilies() {
+        prefetchFonts();
+        try {
+            return FONTS.get().stream().sorted().toArray(String[]::new);
+        } catch (InterruptedException | java.util.concurrent.ExecutionException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return new String[0];
+        }
+    }
 
     public boolean isDark(TerminalSettings s) {
         switch (s.theme) {
@@ -94,14 +125,13 @@ public final class ThemeManager {
     }
 
     private boolean available(String family) {
-        Set<String> f = fontFamilies;
-        if (f == null) {
-            try {
-                f = new HashSet<>(Arrays.asList(GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames()));
-            } catch (RuntimeException | Error e) { f = new HashSet<>(); }
-            fontFamilies = f;
+        prefetchFonts();
+        try {
+            return FONTS.get().contains(family);
+        } catch (InterruptedException | java.util.concurrent.ExecutionException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return false;
         }
-        return f.contains(family);
     }
 
     public static java.awt.Color parseHex(String hex, java.awt.Color fallback) {

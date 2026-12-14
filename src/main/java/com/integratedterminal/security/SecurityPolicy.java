@@ -75,6 +75,63 @@ public final class SecurityPolicy {
         return Optional.empty();
     }
 
+    // ---- elevation ----------------------------------------------------------------------------
+
+    /**
+     * Elevated sessions run the shell with administrator/root rights, so the program must not be modifiable by
+     * ordinary users (otherwise malware running as the user could swap it just before you elevate).
+     * Unix rule: the real file and every directory above it are owned by root and not group/other-writable.
+     */
+    public static Optional<String> validateForElevationUnix(Path exe) {
+        try {
+            Path real = exe.toRealPath();
+            if (!isRootOwned(real)) return Optional.of(real + " is not owned by root.");
+            if (writableByOthers(real)) return Optional.of(real + " is writable by group or others.");
+            for (Path d = real.getParent(); d != null; d = d.getParent()) {
+                if (!isRootOwned(d)) return Optional.of("The folder " + d + " is not owned by root.");
+                if (writableByOthers(d)) return Optional.of("The folder " + d + " is writable by group or others.");
+            }
+            return Optional.empty();
+        } catch (IOException | RuntimeException e) {
+            return Optional.of("The shell's ownership and permissions could not be verified.");
+        }
+    }
+
+    private static boolean isRootOwned(Path p) throws IOException {
+        try {
+            return ((Integer) Files.getAttribute(p, "unix:uid")) == 0;
+        } catch (UnsupportedOperationException | IllegalArgumentException e) {
+            return "root".equals(Files.getOwner(p).getName());
+        }
+    }
+
+    private static boolean writableByOthers(Path p) throws IOException {
+        Set<PosixFilePermission> f = Files.getPosixFilePermissions(p);
+        return f.contains(PosixFilePermission.GROUP_WRITE) || f.contains(PosixFilePermission.OTHERS_WRITE);
+    }
+
+    /** Windows rule: the program lives under the Windows or Program Files folders (admin-only writable by default). */
+    public static Optional<String> validateForElevationWindows(String path, List<String> trustedRoots) {
+        String n = path.replace('\\', '/').toLowerCase(Locale.ROOT);
+        if (n.startsWith("//") || n.contains("/../") || n.endsWith("/..")) return Optional.of("The path is a network path or contains '..'.");
+        for (String r : trustedRoots) {
+            if (r == null || r.isBlank()) continue;
+            String root = r.replace('\\', '/').toLowerCase(Locale.ROOT);
+            if (!root.endsWith("/")) root += "/";
+            if (n.startsWith(root)) return Optional.empty();
+        }
+        return Optional.of("It is not inside the Windows or Program Files folders.");
+    }
+
+    public static List<String> windowsTrustedRoots() {
+        List<String> r = new ArrayList<>();
+        for (String k : new String[] {"SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"}) {
+            String v = System.getenv(k);
+            if (v != null && !v.isBlank()) r.add(v);
+        }
+        return r;
+    }
+
     // ---- working directory ---------------------------------------------------------------------
 
     public static Optional<String> validateWorkingDirectory(String dir) {
