@@ -36,6 +36,8 @@ Each tab costs about 4 threads (reader, process waiter, JediTerm helpers) and 3 
 
 **Output guard cost.** The `OutputGuard` state machine examines every output character. In the 60 MB single-tab flood the run time went from about 7.0 s to about 7.8 s (about 10 %); idle cost is unchanged. In return, an endless unterminated control string no longer grows memory (5 to 7 MB heap after more than 500 million characters, versus 219 MB and rising in 8 s before).
 
+**Round 2 measurements.** Idle process-wait threads (8 idle tabs, 10 s): 0 microseconds of CPU, so idle sessions do not poll. Killing a shell with background jobs: 1,568 ms before, 11 to 14 ms after (PTY hang-up first, zombies not waited for). Kill button 6 to 8 ms, Restart 22 to 32 ms. Exporting a 200,000-line scrollback runs entirely on a background thread (building the text on the UI thread would take about 50 to 120 ms here). The status poll's error path is throttled to one log line per minute.
+
 ## 3. Scrollback memory (60 MB of 64-character lines pushed through one tab)
 | Scrollback setting | Extra heap | Bytes per line |
 |---|---|---|

@@ -14,12 +14,30 @@ import java.util.List;
 import java.util.Map;
 
 /** Detects installed shells. Only absolute, validated executables are ever returned. */
-public final class ShellDetector {
+public class ShellDetector {
+    private volatile List<String> rejections = List.of();
+
+    /** Why existing shell programs were not offered during the last {@link #detect} (for user-visible diagnostics). */
+    public List<String> lastRejections() { return rejections; }
+
+    /** Plain-language description of the prerequisite for this operating system. */
+    public String describeRequirement() {
+        if (OsUtil.isWindows()) {
+            return "Integrated Terminal needs a shell installed on this computer: Command Prompt (cmd.exe in the Windows System32 folder) "
+                 + "or Windows PowerShell (System32\\WindowsPowerShell\\v1.0\\powershell.exe). PowerShell 7+ (pwsh.exe in Program Files) is optional.";
+        }
+        return "Integrated Terminal needs a shell installed on this computer: bash or zsh (or another shell listed in /etc/shells), "
+             + "for example /bin/bash, /usr/bin/bash, /bin/zsh or /bin/sh. The shell must be a regular executable that is not writable by other users.";
+    }
 
     public List<ShellInfo> detect(TerminalSettings settings) {
+        List<String> rejected = new ArrayList<>();
+        rejectionSink.set(rejected);
         Map<String, ShellInfo> found = new LinkedHashMap<>();
         if (OsUtil.isWindows()) detectWindows(found); else detectUnix(found);
         addCustom(settings, found);
+        rejections = List.copyOf(rejected);
+        rejectionSink.remove();
         return new ArrayList<>(found.values());
     }
 
@@ -106,11 +124,17 @@ public final class ShellDetector {
 
     private Path firstValid(List<Path> listed, String name, String... fallbacks) {
         for (Path p : listed) {
-            if (p.getFileName() != null && p.getFileName().toString().equals(name) && SecurityPolicy.validateExecutable(p).isEmpty()) return p;
+            if (p.getFileName() != null && p.getFileName().toString().equals(name)) {
+                var err = SecurityPolicy.validateExecutable(p);
+                if (err.isEmpty()) return p;
+                reject(p, err.get());
+            }
         }
         for (String s : fallbacks) {
             Path p = Path.of(s);
-            if (SecurityPolicy.validateExecutable(p).isEmpty()) return p;
+            var err = SecurityPolicy.validateExecutable(p);
+            if (err.isEmpty()) return p;
+            reject(p, err.get());
         }
         return null;
     }
@@ -121,14 +145,26 @@ public final class ShellDetector {
         if (s.customShellPath == null || s.customShellPath.isBlank()) return;
         try {
             Path p = Path.of(s.customShellPath);
-            if (SecurityPolicy.validateExecutable(p).isEmpty()) {
+            var err = SecurityPolicy.validateExecutable(p);
+            if (err.isEmpty()) {
                 out.put("custom", new ShellInfo("custom", "Custom (" + p.getFileName() + ")", ShellKind.CUSTOM, p, List.of()));
+            } else {
+                reject(p, "custom shell refused: " + err.get());
             }
         } catch (RuntimeException ignored) { /* invalid custom path is simply not offered */ }
     }
 
+    private final ThreadLocal<List<String>> rejectionSink = new ThreadLocal<>();
+
+    private void reject(Path p, String reason) {
+        List<String> sink = rejectionSink.get();
+        if (sink != null && Files.exists(p)) sink.add(p + ": " + reason); // only report programs that exist but were refused
+    }
+
     private void add(Map<String, ShellInfo> out, String id, String name, ShellKind kind, Path p, List<String> args) {
-        if (SecurityPolicy.validateExecutable(p).isEmpty()) out.put(id, new ShellInfo(id, name, kind, p, args));
+        var err = SecurityPolicy.validateExecutable(p);
+        if (err.isEmpty()) out.put(id, new ShellInfo(id, name, kind, p, args));
+        else reject(p, err.get());
     }
 
     private static String envOr(String k, String d) { String v = System.getenv(k); return v == null || v.isBlank() ? d : v; }

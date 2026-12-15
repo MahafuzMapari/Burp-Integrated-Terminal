@@ -76,6 +76,8 @@ public final class PerfTest {
             }, "edt-probe");
             t.setDaemon(true); t.start();
         }
+        long maxUs() { long m = 0; for (long d : delaysUs) m = Math.max(m, d); return m; }
+
         String stop() throws Exception {
             run.set(false); t.join(); Thread.sleep(300);
             List<Long> d = new ArrayList<>(delaysUs); Collections.sort(d);

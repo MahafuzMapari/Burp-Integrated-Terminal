@@ -17,7 +17,7 @@ Reproduce: `bash build.sh && bash run-tests.sh` (Linux, JDK 21, xvfb). A referen
 
 ## 2. Automated results (Linux, headful JDK under Xvfb)
 
-**SUMMARY: 96 passed, 0 failed, 2 informational** (`SelfTest`), plus **2 passed** in `BurpJnaScenarioTest` (J1, J2) and **3 passed** in the emulator robustness tests (E1, E2-osc, E2-dcs) = 101 checks
+**105 passed, 0 failed, 2 informational** (`SelfTest`, run as sections A B C P / D / E), plus **5 passed** in the stand-alone tests (J1, J2, E1, E2-osc, E2-dcs) = 110 checks
 
 Sections: **A** pure logic and policy · **B** real PTY processes · **C** extension-load simulation with a stubbed Montoya API (a Java dynamic proxy, *not* Burp) · **D** live GUI sessions with real key events · **P** paste protection with real clipboard and dialogs.
 
@@ -59,9 +59,12 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | A34 | Output guard: CAN aborts a string, and a new ESC sequence aborts it too (standard terminal behaviour) | PASS | <ESC>]0;abc<ESC>\hello / <ESC>]0;abc<ESC>\<ESC>[31mred |
 | A35 | Output guard: the result never depends on how the stream is split into chunks (300 random streams) | PASS |  |
 | A36 | Output guard: text without escape sequences is untouched | PASS |  |
+| A37 | Shell diagnostics: the requirement text names what to install (bash/zsh, /etc/shells), and a shell that exists but was refused is reported with the reason | PASS | rejections=[/tmp/it_badshell13233318820295118184.sh: custom shell refused: Executable is writable by group or others.] |
+| A38 | Fields shared between the scheduler thread and the EDT (pollTick, shown, panelShown) are volatile | PASS | pollTick=true shown=true panelShown=true  |
 | A19 | Theme palettes differ for dark and light; AUTO follows Burp | PASS |  |
 | B1 | Two concurrent sessions run independently (no cross-talk) | PASS |  |
 | B2 | Terminating a session kills the shell and ALL descendants | PASS | descendants=4 survivors=0 |
+| B11 | Terminating a shell with three running children returns quickly (back-off wait, was a fixed 40 ms poll) | PASS | took 14 ms |
 | B3 | Terminating one session leaves another untouched and responsive | PASS |  |
 | B4 | Double-forked setsid daemon after session kill | INFO | SURVIVED (known limitation: a process that detaches from the tree before termination cannot be found) |
 | B5 | Terminating an unknown/finished session is safe | PASS |  |
@@ -75,27 +78,33 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | C3 | NO process is launched during initialisation (JVM child count unchanged) | PASS | children=1 |
 | C4 | Default tab is present but waits for an explicit 'Start session' | PASS |  |
 | C5 | No listening network socket is created by the extension | PASS | [] |
-| C8 | A settings panel (the configuration form) is registered with Burp's native settings window, with search keywords | PASS | com.integratedterminal.ui.TerminalSettingsPanel@5e955596 |
+| C8 | A settings panel (the configuration form) is registered with Burp's native settings window, with search keywords | PASS | com.integratedterminal.ui.TerminalSettingsPanel@2f490758 |
 | C9 | The toolbar Settings button opens Burp's settings window (not a modal dialog of our own) | PASS | openSettingsWindow calls=1 |
 | C10 | Applying the panel validates, persists through Burp's preference store and saves the new value | PASS | 21 |
 | C6 | Unloading releases all extension threads | PASS | [] |
 | C7 | Initialisation logged no secrets and no errors | PASS | [[IntegratedTerminal] Loaded. No shell is started until you press Start session or New terminal.] |
 | C11 | If settings-panel registration fails the extension still loads and Settings opens the built-in dialog instead | PASS | loaded=true dialog=true |
+| P1 | Single-line paste has ESC/control characters stripped (bracketed-paste break-out) | PASS | ls -la[201~; id |
+| P2 | Multi-line paste shows a confirmation; Cancel pastes nothing | PASS | returned null |
+| P3 | Multi-line paste is delivered only after Paste is chosen | PASS | echo one echo two |
+| P4 | Oversized clipboard (>1,000,000 chars) is refused | PASS | returned null=true |
+| P6 | Paste's enabled-state check reports whether the clipboard holds text, without reading it or showing any dialog | PASS | text=true imageOnly=false |
+| P5 | Bidi override and BEL characters are removed from pasted text | PASS | abc |
 | D0 | Session created but not running until started | PASS | NEW |
-| D1 | Session starts a real PTY shell | PASS | RUNNING pid=977 |
+| D1 | Session starts a real PTY shell | PASS | RUNNING pid=436 |
 | D2 | Real keystrokes reach the shell; output is rendered by the emulator | PASS |  |
 | D3 | OSC 52 clipboard-write sequence from output does NOT change the clipboard | PASS | SENTINEL |
 | D4 | OSC title sequences do not rename the tab or the window | PASS | test-tab / EXPECTED_FRAME_TITLE |
 | D5 | Terminal replies to query sequences contain no attacker-controlled text (title is never echoed back) | PASS | replies=033 [ ? 6 c 033 [ > 0 ; 1 0 ; 0 c 033 [ 0 n 033 [ 8 ; 1 R 033 ] 1 0 ; r g b : d 4 d 4 / d 4 d 4 / d 4 d 4 \a |
 | D6 | Screen-clearing / cursor-movement / conceal sequences are handled without error | PASS |  |
-| D7 | 60 MB output flood: UI/session stay responsive and scrollback stays bounded (limit 1000) | PASS | time=7854ms lines=1033 heapDelta=0MB |
-| D31 | A real shell streaming 80 MB inside an unterminated OSC string: heap stays bounded and ESC c (reset) brings the display back | PASS | heap 6 -> 7 MB |
+| D7 | 60 MB output flood: UI/session stay responsive and scrollback stays bounded (limit 1000) | PASS | time=6428ms lines=1033 heapDelta=-10MB |
+| D31 | A real shell streaming 80 MB inside an unterminated OSC string: heap stays bounded and ESC c (reset) brings the display back | PASS | heap 5 -> 7 MB |
 | D8 | 300 KB of random binary output does not break the emulator | PASS |  |
 | D9 | Busy indicator tracks a foreground command; Interrupt (Ctrl+C) stops it | PASS | busy=true |
 | D23 | Plain Ctrl+L and Ctrl+F are delivered to the running program (^L ^F), not captured by the terminal UI | PASS |  |
 | D10 | Exported text contains the session output and no control characters | PASS | len=4059 |
 | D11 | Live theme + font change applies without error and the session keeps working | PASS |  |
-| D12 | Restart replaces the shell with a new process and kills the old one | PASS | old=977 new=1011 |
+| D12 | Restart replaces the shell with a new process and kills the old one | PASS | old=436 new=469 |
 | D13 | Non-elevated session reports NORMAL privilege (sandbox user is root, so 'verified' is expected here) | PASS | ELEVATED_VERIFIED |
 | D14 | Closing a session terminates its process | PASS |  |
 | D15 | Panel shows default tab without starting any process | PASS | sessions=1 |
@@ -103,10 +112,10 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | D17 | 'New terminal' toolbar button opens and starts a second independent tab | PASS | sessions=2 |
 | D18 | Keyboard shortcut Ctrl+Shift+T opens a new tab | PASS | sessions=3 |
 | D19 | Session count is capped at 16 | PASS | sessions=16 |
-| D20 | Unloading (manager shutdown) terminates every session process | PASS | pids=[1018, 1024, 1029] |
+| D20 | Unloading (manager shutdown) terminates every session process | PASS | pids=[476, 482, 487] |
 | D21 | Unloading releases worker threads | PASS | [] |
 | D22 | Kill requested while the shell is still STARTING does not leave a running shell | PASS | state=TERMINATED live=0 |
-| D24 | Dialog text width follows the font size (36-62 character widths) and stays inside the window; text is fully shown | PASS | widths=[528, 528, 792] heights=[82, 153, 231] |
+| D24 | Dialog text width follows the font size (36-62 character widths) and stays inside the window; text is fully shown | PASS | widths=[532, 532, 792] heights=[82, 153, 231] |
 | D25 | In a small window the dialog never exceeds 90% of the window width | PASS | wide=532 small=396 |
 | D26 | Repaint/blink timer runs while the terminal is visible, is paused while hidden, and resumes when shown again | PASS | visible=true hidden=false reshown=true |
 | D27 | Output that arrives while the terminal is hidden is still captured by the emulator | PASS |  |
@@ -115,12 +124,12 @@ Sections: **A** pure logic and policy · **B** real PTY processes · **C** exten
 | D29b | Focus owner right after the paste dialog was cancelled (no window manager under Xvfb) | INFO | SafePanel |
 | D29 | Real Ctrl+Shift+V on a multi-line clipboard: confirmation appears; Cancel types nothing; Paste delivers the text (bracketed paste holds it until Enter), which then runs | PASS | dialog1=true nothingTyped=true dialog2=true landed=true heldUntilEnter=true executed=true |
 | D30 | Building the context menu (clipboard probe) shows no dialog and keeps Paste enabled; choosing Paste from the menu does show the warning, and Cancel types nothing | PASS | built=true dialogDuringMenu=false pasteEnabled=true warningOnMenuPaste=true nothingTyped=true |
-| P1 | Single-line paste has ESC/control characters stripped (bracketed-paste break-out) | PASS | ls -la[201~; id |
-| P2 | Multi-line paste shows a confirmation; Cancel pastes nothing | PASS | returned null |
-| P3 | Multi-line paste is delivered only after Paste is chosen | PASS | echo one echo two |
-| P4 | Oversized clipboard (>1,000,000 chars) is refused | PASS | returned null=true |
-| P6 | Paste's enabled-state check reports whether the clipboard holds text, without reading it or showing any dialog | PASS | text=true imageOnly=false |
-| P5 | Bidi override and BEL characters are removed from pasted text | PASS | abc |
+| D32 | No shell on the machine: a visible error names the missing prerequisite (and why candidates were refused), the Burp error log records it, shell-dependent buttons are disabled, and 'Detect shells again' recovers | PASS | shown=true disabled=true logged=true recovered=true |
+| D33 | A shell that disappears after detection fails with a message naming the program and pointing to Settings; no process is launched | PASS | The shell program /nonexistent/ghostsh is not available: Not a regular file. Install it again or choose another shell in Settings. |
+| D34 | An unexpected exception in the status poll is logged as an ERROR with its type (not hidden at debug level), at most once per minute, and polling continues | PASS | polls=7 errorLogs=1 |
+| D35 | Idle sessions do not poll: the process-wait threads (IT-process-*) used under 20 ms of CPU in 10 s with 8 idle tabs | PASS | threads=8 cpu=0 us |
+| D36 | Exporting a 200,000-line scrollback builds and writes the text off the EDT: the UI thread is never blocked for long, and the file is complete and owner-only | PASS | text was built on thread 'SwingWorker-pool-1-thread-1' (not the EDT); building it on the EDT takes 122 ms here for 9 M chars (grows with window width, CPU speed and output in flight); worst UI-thread delay during ExportTask 0 ms; file lines=200039 |
+| D37 | Kill ends a shell with two background jobs within 600 ms, and Restart brings a new shell up within 1.5 s (a hang-up reaches the shell; zombies are not waited for) | PASS | kill=8 ms, restart=36 ms |
 
 ### Notes on specific results
 * **B4 (INFO):** a process that double-forks and calls `setsid` *before* the session is killed survives session termination. It is no longer a descendant of the shell and has no controlling terminal, so it cannot be found or hung up. Known limitation (see SECURITY.md, T13).
@@ -146,6 +155,9 @@ Results and method: PERFORMANCE.md and SECURITY.md §11. New automated tests: A2
 ## 2e. Review requests and the unbounded-string finding
 See `REVIEW_RESPONSE.md`. New tests: A30 (unload steps), A31 (exit watching), A32 to A36 (output guard), C8 to C11 (native settings panel and its fallback), D30, D29a (paste), D31 (OSC flood from a real shell), P6, E1 (seeded random-byte fuzz through the real emulator), E2 (endless unterminated OSC/DCS memory test).
 
+## 2f. Second review round (five requests)
+See `REVIEW_RESPONSE.md` (round 2). New tests: A37 (shell diagnostics), A38 (volatile fields), B11 and D37 (kill/restart latency), D32 (no-shell UI), D33 (vanished shell), D34 (poll-failure logging), D35 (idle process threads cost nothing), D36 (export off the EDT). `run-tests.sh` accepts section names (`A B C D E P`, or `pre` for the stand-alone tests) because the full run now exceeds five minutes on a one-core machine.
+
 ## 3. Defects found during testing (all fixed before this report)
 1. **Rendering bug (found by screenshot review):** text cells were drawn black-on-white in the dark theme because JediTerm's deprecated `getDefaultStyle()` was not following the theme. Fixed; re-checked visually in both themes (`docs/screenshots/`). *No automated test covers colours.*
 2. **Unload race (found by code review):** `ProcessManager.shutdown()` could interrupt kills already queued by `session.close()`. Fixed (waits for pending kills, max 6 s). Covered indirectly by D20.
@@ -162,7 +174,8 @@ See `REVIEW_RESPONSE.md`. New tests: A30 (unload steps), A31 (exit watching), A3
 13. **Unbounded OSC/DCS strings (found by chasing a flaky fuzz test):** hostile output could exhaust Burp's heap and blind a tab. Fixed with `OutputGuard`; A32 to A36, D31, E1, E2.
 14. **`awaitExit` could leave a session RUNNING; status poller could die silently; unload swallowed errors (review requests 2 and 3):** fixed; A30, A31.
 15. **Double paste prompt (observed) and possible Ctrl+V leak on cancel (predicted, not observed):** found when the first attempt at review request 4 (a prompt on every clipboard read) was exercised by the real-keyboard test; fixed by changing the Paste action's enabled-state; D29, D29a (guards the predicted leak), D30.
-16. Several *test* bugs (D10 expected output that had legitimately scrolled out of a 1000-line scrollback; P-section used `null` as its "not finished" marker). Tests corrected; the product was not at fault.
+16. **Kill and Restart took about 1.6 s (found by test B11):** `destroy()` sends SIGTERM, which an interactive shell ignores, so every kill waited out the 1.5 s grace period; and killed background jobs stay zombies until init reaps them, which `ProcessHandle.isAlive()` counts as alive (it could also have produced a false "N processes could not be terminated" warning). Fixed: the PTY is closed first (hang-up), and zombies count as dead on Linux. Kill now takes about 6 to 14 ms, Restart about 22 to 32 ms. Closing a tab was already fast because disposing the emulator closed the PTY. macOS and Windows behaviour is unmeasured.
+17. Several *test* bugs (D10 expected output that had legitimately scrolled out of a 1000-line scrollback; P-section used `null` as its "not finished" marker). Tests corrected; the product was not at fault.
 
 ## 4. NOT verified (you must test these)
 | Area | Why not tested | What to check |

@@ -45,6 +45,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Self-contained functional + security test run (no JUnit needed). Run under Xvfb on Linux. */
@@ -56,11 +57,14 @@ public final class SelfTest {
 
     public static void main(String[] args) throws Exception {
         Files.createDirectories(TMP);
-        guarded("A", SelfTest::sectionA);
-        guarded("B", SelfTest::sectionB);
-        guarded("C", SelfTest::sectionC);
-        guarded("D", SelfTest::sectionD);
-        guarded("P", () -> HandlerTest.run(R));
+        // Optional arguments select sections (A B C D E P); no arguments runs everything.
+        Set<String> only = args.length == 0 ? Set.of("A", "B", "C", "D", "E", "P") : new HashSet<>(java.util.Arrays.asList(args));
+        if (only.contains("A")) guarded("A", SelfTest::sectionA);
+        if (only.contains("B")) guarded("B", SelfTest::sectionB);
+        if (only.contains("C")) guarded("C", SelfTest::sectionC);
+        if (only.contains("D")) guarded("D", SelfTest::sectionD);
+        if (only.contains("E")) guarded("E", SelfTest::sectionE);
+        if (only.contains("P")) guarded("P", () -> HandlerTest.run(R));
         R.summary();
         System.exit(R.failures() == 0 ? 0 : 1);
     }
@@ -270,6 +274,22 @@ public final class SelfTest {
         String noStrings = "no escapes here \u0001\u0002\u0003 \u00e9\u4e2d".repeat(500);
         R.check("A36", "Output guard: text without escape sequences is untouched", new com.integratedterminal.terminal.OutputGuard().filter(noStrings).equals(noStrings), "");
 
+        ShellDetector sd = new ShellDetector();
+        String req = sd.describeRequirement();
+        Path badShell = Files.createTempFile("it_badshell", ".sh");
+        Files.setPosixFilePermissions(badShell, PosixFilePermissions.fromString("rwxrwxrwx"));
+        TerminalSettings withBad = new TerminalSettings(); withBad.customShellPath = badShell.toString();
+        sd.detect(withBad);
+        boolean rejectionNamed = sd.lastRejections().stream().anyMatch(r -> r.contains(badShell.toString()) && r.contains("writable"));
+        Files.deleteIfExists(badShell);
+        R.check("A37", "Shell diagnostics: the requirement text names what to install (bash/zsh, /etc/shells), and a shell that exists but was refused is reported with the reason",
+                req.contains("bash") && req.contains("zsh") && req.contains("/etc/shells") && rejectionNamed, "rejections=" + sd.lastRejections());
+        boolean volatileOk = true; StringBuilder vd = new StringBuilder();
+        for (String fname : new String[] {"pollTick", "shown", "panelShown"}) {
+            java.lang.reflect.Field fld = TerminalSession.class.getDeclaredField(fname);
+            boolean v = java.lang.reflect.Modifier.isVolatile(fld.getModifiers()); volatileOk &= v; vd.append(fname).append('=').append(v).append(' ');
+        }
+        R.check("A38", "Fields shared between the scheduler thread and the EDT (pollTick, shown, panelShown) are volatile", volatileOk, vd.toString());
         ThemeManager tm = new ThemeManager(() -> true);
         TerminalSettings dark = new TerminalSettings(); dark.theme = TerminalSettings.ThemeMode.DARK;
         TerminalSettings light = new TerminalSettings(); light.theme = TerminalSettings.ThemeMode.LIGHT;
@@ -313,7 +333,16 @@ public final class SelfTest {
 
     static Map<String, String> env() { return SecurityPolicy.buildEnvironment(System.getenv(), TerminalSettings.EnvMode.INHERIT_FILTERED, Map.of()); }
 
-    static boolean alive(long pid) { return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false); }
+    /** Alive means able to run code: a zombie (exited, waiting for its parent or init to collect it) is not alive. */
+    static boolean alive(long pid) { return ProcessHandle.of(pid).map(h -> h.isAlive() && !zombie(pid)).orElse(false); }
+
+    static boolean zombie(long pid) {
+        try {
+            String st = Files.readString(Path.of("/proc/" + pid + "/stat"));
+            int c = st.lastIndexOf(')');
+            return c > 0 && st.charAt(c + 2) == 'Z';
+        } catch (IOException | RuntimeException e) { return false; }
+    }
 
     static void sectionB() throws Exception {
         ProcessManager pm = new ProcessManager(LOG);
@@ -332,6 +361,13 @@ public final class SelfTest {
         Thread.sleep(500);
         boolean allDead = tree.size() >= 3 && tree.stream().noneMatch(SelfTest::alive) && !alive(pidA);
         R.check("B2", "Terminating a session kills the shell and ALL descendants", allDead, "descendants=" + tree.size() + " survivors=" + left);
+        {
+            Pty kp = new Pty(pm, UUID.randomUUID(), bash(), env());
+            kp.send("sleep 400 &\nsleep 401 &\nsleep 402 &\necho kids_$((2+2))_up\n"); kp.waitFor("kids_4_up", 5000); Thread.sleep(300);
+            java.util.UUID kid = pm.liveIds().stream().filter(x -> !x.equals(ia) && !x.equals(ib)).findFirst().orElse(null);
+            long t0 = System.nanoTime(); pm.terminate(kid).get(); long ms = (System.nanoTime() - t0) / 1_000_000;
+            R.check("B11", "Terminating a shell with three running children returns quickly (back-off wait, was a fixed 40 ms poll)", ms < 500 && !alive(kp.p.pid()), "took " + ms + " ms");
+        }
         b.send("echo still_$((20+22))_alive\n");
         R.check("B3", "Terminating one session leaves another untouched and responsive", b.waitFor("still_42_alive", 5000) && alive(b.p.pid()), "");
 
@@ -689,10 +725,21 @@ public final class SelfTest {
 
         panelAndManagerTests();
         startKillRace();
+    }
+
+    /** Later GUI tests: dialogs, timers, budget, paste, no-shell UI, poll logging, idle cost, export, kill latency. */
+    static void sectionE() throws Exception {
+        robot = new Robot(); robot.setAutoDelay(12);
         dialogScaling();
         timerVisibility();
         budgetIntegration();
         pasteEndToEnd();
+        noShellUi();
+        vanishedShell();
+        pollFailureLogging();
+        idleProcessThreads();
+        exportOffEdt();
+        killAndRestartLatency();
     }
 
     static boolean repaintTimerRunning(TerminalSession s) throws Exception {
@@ -825,6 +872,163 @@ public final class SelfTest {
         R.check("D30", "Building the context menu (clipboard probe) shows no dialog and keeps Paste enabled; choosing Paste from the menu does show the warning, and Cancel types nothing",
                 built[0] && !dialogDuringMenu && enabled && cancelled[0] && menuPasteBlocked,
                 "built=" + built[0] + " dialogDuringMenu=" + dialogDuringMenu + " pasteEnabled=" + enabled + " warningOnMenuPaste=" + cancelled[0] + " nothingTyped=" + menuPasteBlocked);
+        SwingUtilities.invokeAndWait(() -> { h[0].close(); f[0].dispose(); });
+        svc.processes().shutdown(); svc.scheduler().shutdownNow();
+    }
+
+    static String allText(Component c) {
+        StringBuilder sb = new StringBuilder();
+        if (c instanceof javax.swing.JLabel) sb.append(((javax.swing.JLabel) c).getText()).append('\n');
+        if (c instanceof javax.swing.text.JTextComponent) sb.append(((javax.swing.text.JTextComponent) c).getText()).append('\n');
+        if (c instanceof AbstractButton) sb.append(((AbstractButton) c).getText()).append('\n');
+        if (c instanceof Container) for (Component k : ((Container) c).getComponents()) sb.append(allText(k));
+        return sb.toString();
+    }
+
+    static LoggingManager capturingLog(List<String> sink) {
+        Object lg = stub(burp.api.montoya.logging.Logging.class, (n, args2) -> { if (args2.length > 0 && args2[0] instanceof String) sink.add((String) args2[0]); return null; });
+        return new LoggingManager((burp.api.montoya.logging.Logging) lg);
+    }
+
+    static void noShellUi() throws Exception {
+        List<String> logs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        LoggingManager lm = capturingLog(logs);
+        boolean[] available = {false};
+        ShellDetector det = new ShellDetector() {
+            @Override public List<ShellInfo> detect(TerminalSettings s) { return available[0] ? super.detect(s) : List.of(); }
+        };
+        TerminalSettings st = new TerminalSettings();
+        SessionServices svc = services(st);
+        TerminalTabManager mgr = new TerminalTabManager(svc);
+        TerminalPanel[] panel = new TerminalPanel[1]; JFrame[] f = new JFrame[1];
+        SwingUtilities.invokeAndWait(() -> {
+            panel[0] = new TerminalPanel(mgr, new PrivilegeManager(), svc.config(), det, lm);
+            panel[0].createDefaultTab();
+            f[0] = new JFrame("noshell"); f[0].add(panel[0]); f[0].setSize(1100, 650); f[0].setVisible(true);
+        });
+        Thread.sleep(500);
+        String text = onEdt(() -> allText(panel[0]));
+        AbstractButton nt = findButton(panel[0], "New terminal"), el = findButton(panel[0], "Run as Administrator / Root");
+        boolean shown = text.contains("No supported shell found") && text.contains("bash") && text.contains("/etc/shells") && text.contains("Detect shells again");
+        boolean disabled = !nt.isEnabled() && !el.isEnabled() && mgr.sessions().isEmpty();
+        boolean logged = logs.stream().anyMatch(l -> l.contains("No supported shell found") && l.contains("bash"));
+        available[0] = true;
+        SwingUtilities.invokeAndWait(() -> findButton(panel[0], "Detect shells again").doClick());
+        Thread.sleep(300);
+        String text2 = onEdt(() -> allText(panel[0]));
+        boolean recovered = nt.isEnabled() && el.isEnabled() && text2.contains("No terminal sessions") && !text2.contains("No supported shell found");
+        R.check("D32", "No shell on the machine: a visible error names the missing prerequisite (and why candidates were refused), the Burp error log records it, shell-dependent buttons are disabled, and 'Detect shells again' recovers",
+                shown && disabled && logged && recovered, "shown=" + shown + " disabled=" + disabled + " logged=" + logged + " recovered=" + recovered);
+        SwingUtilities.invokeAndWait(() -> { panel[0].dispose(); mgr.shutdown(); f[0].dispose(); });
+    }
+
+    static void vanishedShell() throws Exception {
+        SessionServices svc = services(new TerminalSettings());
+        ShellInfo ghost = new ShellInfo("ghost", "Ghost shell", com.integratedterminal.shell.ShellKind.CUSTOM, Path.of("/nonexistent/ghostsh"), List.of());
+        TerminalSession[] h = new TerminalSession[1];
+        SwingUtilities.invokeAndWait(() -> { h[0] = new TerminalSession(svc, ghost, false, "ghost"); h[0].start(); });
+        Thread.sleep(300);
+        R.check("D33", "A shell that disappears after detection fails with a message naming the program and pointing to Settings; no process is launched",
+                h[0].state() == TerminalSession.State.FAILED && h[0].failure().contains("/nonexistent/ghostsh") && h[0].failure().contains("Settings") && svc.processes().liveCount() == 0, h[0].failure());
+        SwingUtilities.invokeAndWait(h[0]::close);
+        svc.processes().shutdown(); svc.scheduler().shutdownNow();
+    }
+
+    static void pollFailureLogging() throws Exception {
+        List<String> logs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        LoggingManager lm = capturingLog(logs);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        ProcessManager pm = new ProcessManager(lm) {
+            @Override public boolean hasChildProcesses(com.pty4j.PtyProcess p) { calls.incrementAndGet(); throw new IllegalStateException("simulated poll failure"); }
+        };
+        ConfigurationManager cfg = new ConfigurationManager(null);
+        SessionServices svc = new SessionServices(pm, new PrivilegeManager(), new ThemeManager(() -> true), cfg, lm,
+                Executors.newScheduledThreadPool(2, r -> { Thread t = new Thread(r, "IT-scheduler-test"); t.setDaemon(true); return t; }));
+        ShellInfo sh = new ShellDetector().detect(new TerminalSettings()).get(0);
+        TerminalSession[] h = new TerminalSession[1]; JFrame[] f = new JFrame[1];
+        SwingUtilities.invokeAndWait(() -> { h[0] = new TerminalSession(svc, sh, false, "pf"); f[0] = new JFrame("pf"); f[0].add(h[0].view()); f[0].setSize(800, 400); f[0].setVisible(true); h[0].start(); });
+        Thread.sleep(7500);
+        long errors = logs.stream().filter(l -> l.contains("ERROR") && l.contains("Status poll failed") && l.contains("IllegalStateException")).count();
+        R.check("D34", "An unexpected exception in the status poll is logged as an ERROR with its type (not hidden at debug level), at most once per minute, and polling continues",
+                calls.get() >= 4 && errors == 1 && h[0].state() == TerminalSession.State.RUNNING, "polls=" + calls.get() + " errorLogs=" + errors);
+        SwingUtilities.invokeAndWait(() -> { h[0].close(); f[0].dispose(); });
+        pm.shutdown(); svc.scheduler().shutdownNow();
+    }
+
+    static void idleProcessThreads() throws Exception {
+        TerminalSettings st = new TerminalSettings();
+        SessionServices svc = services(st);
+        ShellInfo sh = new ShellDetector().detect(st).get(0);
+        TerminalTabManager mgr = new TerminalTabManager(svc);
+        JFrame[] f = new JFrame[1];
+        SwingUtilities.invokeAndWait(() -> { f[0] = new JFrame("idle"); f[0].setSize(600, 400); f[0].setVisible(true); for (int i = 0; i < 8; i++) mgr.create(sh, false, true); });
+        Thread.sleep(4000);
+        java.lang.management.ThreadMXBean tm = java.lang.management.ManagementFactory.getThreadMXBean();
+        java.util.Map<Long, Long> before = new java.util.HashMap<>(); java.util.Map<Long, String> names = new java.util.HashMap<>();
+        for (long id : tm.getAllThreadIds()) { java.lang.management.ThreadInfo ti = tm.getThreadInfo(id); if (ti != null && (ti.getThreadName().startsWith("IT-process") || ti.getThreadName().startsWith("IT-kill"))) { before.put(id, tm.getThreadCpuTime(id)); names.put(id, ti.getThreadName()); } }
+        Thread.sleep(10_000);
+        long usedNs = 0; for (long id : before.keySet()) { long now = tm.getThreadCpuTime(id); if (now >= 0) usedNs += now - before.get(id); }
+        R.check("D35", "Idle sessions do not poll: the process-wait threads (IT-process-*) used under 20 ms of CPU in 10 s with 8 idle tabs",
+                !before.isEmpty() && usedNs < 20_000_000L, "threads=" + before.size() + " cpu=" + usedNs / 1000 + " us");
+        SwingUtilities.invokeAndWait(() -> { mgr.shutdown(); f[0].dispose(); });
+    }
+
+    static void killAndRestartLatency() throws Exception {
+        TerminalSettings st = new TerminalSettings();
+        SessionServices svc = services(st);
+        ShellInfo sh = new ShellDetector().detect(st).stream().filter(x -> x.id().equals("bash")).findFirst().orElse(new ShellDetector().detect(st).get(0));
+        TerminalSession[] h = new TerminalSession[1]; JFrame[] f = new JFrame[1];
+        SwingUtilities.invokeAndWait(() -> { h[0] = new TerminalSession(svc, sh, false, "lat"); f[0] = new JFrame("lat"); f[0].add(h[0].view()); f[0].setSize(800, 400); f[0].setVisible(true); h[0].start(); });
+        long end = System.currentTimeMillis() + 8000; while (h[0].state() != TerminalSession.State.RUNNING && System.currentTimeMillis() < end) Thread.sleep(50);
+        Thread.sleep(500);
+        sendRaw(h[0], "sleep 700 &\nsleep 701 &\necho jobs_$((3+4))_started\n"); waitText(h[0], "jobs_7_started", 1, 5000); Thread.sleep(300);
+        long t0 = System.nanoTime();
+        SwingUtilities.invokeAndWait(() -> h[0].terminate(null));
+        while (h[0].state() != TerminalSession.State.TERMINATED && System.nanoTime() - t0 < 6_000_000_000L) Thread.sleep(5);
+        long killMs = (System.nanoTime() - t0) / 1_000_000;
+        boolean killed = h[0].state() == TerminalSession.State.TERMINATED;
+        long oldPid = h[0].pid();
+        long t1 = System.nanoTime();
+        SwingUtilities.invokeAndWait(h[0]::restart);
+        while ((h[0].state() != TerminalSession.State.RUNNING || h[0].pid() == oldPid) && System.nanoTime() - t1 < 8_000_000_000L) Thread.sleep(5);
+        long restartMs = (System.nanoTime() - t1) / 1_000_000;
+        R.check("D37", "Kill ends a shell with two background jobs within 600 ms, and Restart brings a new shell up within 1.5 s (a hang-up reaches the shell; zombies are not waited for)",
+                killed && killMs < 600 && h[0].state() == TerminalSession.State.RUNNING && restartMs < 1500, "kill=" + killMs + " ms, restart=" + restartMs + " ms");
+        SwingUtilities.invokeAndWait(() -> { h[0].close(); f[0].dispose(); });
+        svc.processes().shutdown(); svc.scheduler().shutdownNow();
+    }
+
+    static void exportOffEdt() throws Exception {
+        TerminalSettings st = new TerminalSettings(); st.scrollback = 200_000;
+        SessionServices svc = services(st);
+        ShellInfo sh = new ShellDetector().detect(st).stream().filter(x -> x.id().equals("bash")).findFirst().orElse(new ShellDetector().detect(st).get(0));
+        TerminalSession[] h = new TerminalSession[1]; JFrame[] f = new JFrame[1];
+        SwingUtilities.invokeAndWait(() -> { h[0] = new TerminalSession(svc, sh, false, "exp"); f[0] = new JFrame("exp"); f[0].add(h[0].view()); f[0].setSize(1300, 700); f[0].setVisible(true); h[0].start(); });
+        long end = System.currentTimeMillis() + 8000; while (h[0].state() != TerminalSession.State.RUNNING && System.currentTimeMillis() < end) Thread.sleep(100);
+        Thread.sleep(800);
+        sendRaw(h[0], "yes 0123456789abcdef0123456789abcdef0123456789abcdef | head -n 260000; echo export_ready_$((1+1))\n");
+        boolean ready = waitText(h[0], "export_ready_2", 1, 150_000);
+        // cost of the old behaviour: building the text on the EDT
+        long[] syncMs = new long[1]; int[] syncLen = new int[1];
+        SwingUtilities.invokeAndWait(() -> { long t0 = System.nanoTime(); syncLen[0] = h[0].exportText().length(); syncMs[0] = (System.nanoTime() - t0) / 1_000_000; });
+        // the real export: text is built and the file written in the background while the EDT is probed
+        Path out = TMP.resolve("export-big.txt"); Files.deleteIfExists(out);
+        PerfTest.EdtProbe probe = new PerfTest.EdtProbe(); probe.start();
+        Supplier<String> realSup = onEdt(h[0]::exportTextSupplier);
+        boolean[] builtOnEdt = new boolean[] {true}; String[] builder = new String[1];
+        Supplier<String> sup = () -> { builtOnEdt[0] = SwingUtilities.isEventDispatchThread(); builder[0] = Thread.currentThread().getName(); return realSup.get(); };
+        javax.swing.SwingWorker<Void, Void> w = com.integratedterminal.ui.ExportTask.create(sup, out, false, t -> System.err.println("export failed: " + t));
+        w.execute();
+        long wend = System.currentTimeMillis() + 90_000; while (!w.isDone() && System.currentTimeMillis() < wend) Thread.sleep(50);
+        Thread.sleep(300);
+        probe.stop();
+        long maxEdtMs = probe.maxUs() / 1000;
+        long lines = Files.exists(out) ? Files.lines(out).count() : -1;
+        boolean perms = Files.exists(out) && Files.getPosixFilePermissions(out).equals(PosixFilePermissions.fromString("rw-------"));
+        R.check("D36", "Exporting a 200,000-line scrollback builds and writes the text off the EDT: the UI thread is never blocked for long, and the file is complete and owner-only",
+                ready && w.isDone() && lines >= 190_000 && perms && !builtOnEdt[0] && maxEdtMs < Math.max(150, syncMs[0] / 3),
+                "text was built on thread '" + builder[0] + "' (not the EDT); building it on the EDT takes " + syncMs[0] + " ms here for " + syncLen[0] / 1_000_000 + " M chars (grows with window width, CPU speed and output in flight); worst UI-thread delay during ExportTask " + maxEdtMs + " ms; file lines=" + lines);
+        Files.deleteIfExists(out);
         SwingUtilities.invokeAndWait(() -> { h[0].close(); f[0].dispose(); });
         svc.processes().shutdown(); svc.scheduler().shutdownNow();
     }

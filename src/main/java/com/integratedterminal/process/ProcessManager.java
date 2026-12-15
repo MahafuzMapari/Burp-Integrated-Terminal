@@ -24,7 +24,7 @@ import java.util.stream.Collectors;
  * (never through string concatenation), only when a caller passes an explicit launch request, and are
  * always cleaned up together with their descendants.
  */
-public final class ProcessManager {
+public class ProcessManager {
     private final LoggingManager log;
     private final Map<UUID, PtyProcess> live = new ConcurrentHashMap<>();
     private final java.util.Set<CompletableFuture<Integer>> pendingKills = ConcurrentHashMap.newKeySet();
@@ -122,6 +122,9 @@ public final class ProcessManager {
 
     public int liveCount() { return live.size(); }
 
+    /** Ids of sessions that currently have a managed process (diagnostics and tests). */
+    public java.util.Set<UUID> liveIds() { return java.util.Set.copyOf(live.keySet()); }
+
     /** Runs a short-lived launcher (used for the Windows UAC hand-off). Output is discarded. */
     public CompletableFuture<Integer> runLauncher(List<String> argv, long timeoutSeconds) {
         return CompletableFuture.supplyAsync(() -> {
@@ -184,7 +187,17 @@ public final class ProcessManager {
         }
     }
 
-    /** Graceful stop of the process and all descendants, escalating to a forced kill. Returns survivors. */
+    /**
+     * Stops the process and all descendants. Order matters:
+     * <ol>
+     *   <li>close the PTY: the kernel then hangs up the session, which makes an interactive shell exit within milliseconds and
+     *       makes it hang up its background jobs (interactive shells <em>ignore</em> the SIGTERM that {@code destroy()} sends);</li>
+     *   <li>{@code destroy()} for the shell and every descendant found beforehand (SIGTERM, covers programs that survive a hang-up);</li>
+     *   <li>after a grace period, a forced kill.</li>
+     * </ol>
+     * A process that has been killed but not yet reaped by its parent (a zombie) is treated as gone.
+     * @return the number of processes that could not be stopped
+     */
     static int killTree(PtyProcess p) {
         List<ProcessHandle> kids;
         try {
@@ -192,6 +205,8 @@ public final class ProcessManager {
         } catch (RuntimeException e) {
             kids = List.of();
         }
+        closeQuietly(p.getOutputStream());
+        closeQuietly(p.getInputStream());
         try { p.destroy(); } catch (RuntimeException ignored) { /* already gone */ }
         for (ProcessHandle k : kids) {
             try { k.destroy(); } catch (RuntimeException ignored) { /* not permitted or gone */ }
@@ -204,21 +219,49 @@ public final class ProcessManager {
             }
             waitUntilDead(p, kids, 700);
         }
-        int survivors = p.isAlive() ? 1 : 0;
-        for (ProcessHandle k : kids) if (k.isAlive()) survivors++;
+        int survivors = alive(p) ? 1 : 0;
+        for (ProcessHandle k : kids) if (alive(k)) survivors++;
         return survivors;
     }
 
+    private static void closeQuietly(java.io.Closeable c) {
+        try { if (c != null) c.close(); } catch (IOException | RuntimeException ignored) { /* the process is being stopped anyway */ }
+    }
+
+    private static boolean alive(PtyProcess p) {
+        return p.isAlive() && !isZombie(p.pid());
+    }
+
+    private static boolean alive(ProcessHandle h) {
+        return h.isAlive() && !isZombie(h.pid());
+    }
+
+    /** Linux only: state 'Z' in /proc/&lt;pid&gt;/stat. A zombie has exited and only waits for its parent to collect it. */
+    private static boolean isZombie(long pid) {
+        if (OsUtil.family() != OsUtil.Family.LINUX) return false;
+        try {
+            String stat = Files.readString(Path.of("/proc", Long.toString(pid), "stat"));
+            int close = stat.lastIndexOf(')');
+            return close > 0 && close + 2 < stat.length() && stat.charAt(close + 2) == 'Z';
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
     private static boolean anyAlive(PtyProcess p, List<ProcessHandle> kids) {
-        if (p.isAlive()) return true;
-        for (ProcessHandle k : kids) if (k.isAlive()) return true;
+        if (alive(p)) return true;
+        for (ProcessHandle k : kids) if (alive(k)) return true;
         return false;
     }
 
     private static void waitUntilDead(PtyProcess p, List<ProcessHandle> kids, long millis) {
+        // Only runs while a tab is being closed. Back off from 10 ms to 100 ms: quick exits are noticed within 10 ms and a slow
+        // one costs about a dozen wakeups instead of dozens. (Idle sessions never poll: they block in waitFor().)
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        long pause = 10;
         while (anyAlive(p, kids) && System.nanoTime() < end) {
-            try { Thread.sleep(40); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            try { Thread.sleep(pause); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            pause = Math.min(pause * 2, 100);
         }
     }
 }

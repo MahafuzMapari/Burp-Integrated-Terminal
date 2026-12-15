@@ -20,6 +20,9 @@ Done: hidden terminals' repaint timers paused (reflection on JediTerm `myRepaint
 ## Review round (latest)
 Done: native settings panel (`SettingsForm`/`TerminalSettingsPanel`, fallback dialog), `awaitExit` can't fail (+ poller guarded), `Unloader` steps, paste check without stack inspection (Paste enabled-state overridden in `SafePanel.getActions`), and **`OutputGuard`** (JediTerm has unbounded OSC/DCS buffers: memory DoS + blind display). 101 checks. See REVIEW_RESPONSE.md. Open: verify in real Burp (settings panel placement, everything else in TESTING.md §4), dependency CVE scan.
 
+## Review round 2 (latest)
+Done: no-shell error UI (`ShellDetector.describeRequirement/lastRejections`, `TerminalPanel.updateShellDependentUi`), export off the EDT (`ExportTask`, `TerminalSession.exportTextSupplier`), volatile `pollTick`, throttled ERROR logging for poll failures, kill-wait back-off, and **PTY-close-first kill + zombie-aware liveness** (interactive shells ignore SIGTERM). 110 checks; run in sections because the full run exceeds 5 minutes on one core (`run-tests.sh pre | A B C P | D | E`). macOS/Windows kill timing unmeasured.
+
 ## Key decisions
 SecurityPolicy (not SecurityManager); IntegratedTerminalExtension (not BurpExtension); no command-input API besides keystrokes/paste/Interrupt; argv-only launches; default tab waits for Start; Windows elevation = `sudo --inline` embedded when enabled, else external UAC window; Linux/macOS elevation = `sudo -- <shell>` in the PTY, never `-S`, no passwords handled; env default INHERIT_FILTERED; JediTerm default shortcuts rebound off plain Ctrl keys; no hyperlinks, no title handling, no OSC 52 (JediTerm has none); paste confirmation is in the handler's `getContents`; the Paste action's enabled-state is overridden so the handler only sees real pastes.
 

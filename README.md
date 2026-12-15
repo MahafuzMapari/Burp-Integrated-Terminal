@@ -39,7 +39,7 @@ It is a *real* terminal (a pseudo-terminal plus an xterm-compatible emulator), n
 
 | Platform | Status |
 |---|---|
-| **Linux** | ✅ Confirmed working in real Burp (tester report), plus 101 automated checks |
+| **Linux** | ✅ Confirmed working in real Burp (tester report), plus 110 automated checks |
 | **macOS (Apple Silicon)** | ✅ Confirmed working in real Burp (tester report) |
 | **Windows 10/11** | ⚠️ **Untested.** Built to work (ConPTY via pty4j) but never run on Windows |
 | **Elevated sessions** | Linux/macOS via `sudo` in the tab; Windows 11 24H2+ via Inline `sudo` (untested); otherwise a separate UAC window |
@@ -127,6 +127,11 @@ Measured on a small 1-vCPU Linux machine (not inside Burp, not on Windows/macOS;
 - **Memory is bounded:** about 0.7 MB per 1,000 scrollback lines per tab, and all tabs share a 300,000-line budget (about 210 MB worst case).
 - No leaks after 40 open/close cycles; shutdown takes about 90 ms and leaves no processes behind.
 
+## Troubleshooting
+
+- **"No supported shell found"** (shown in the terminal area and in Burp's Extensions > Errors): the machine has no usable shell. Install bash or zsh (Linux/macOS) or make sure cmd.exe / Windows PowerShell exists (Windows), or set a custom shell in the Integrated Terminal settings, then press **Detect shells again**. The message also lists programs that exist but were refused (for example a shell that other users can modify).
+- **"Could not start ..." banner:** press **Copy details** and include the text in a bug report; the same details are in Burp's Errors output.
+
 ## Known limitations
 
 - **Windows has never been run**, including Windows 11 Inline-sudo elevation.
@@ -153,7 +158,7 @@ Linux, with a full (non-headless) JDK 21 and `xvfb`:
 bash run-tests.sh
 ```
 
-101 automated checks cover security policy, real PTY processes and process-tree cleanup, a stubbed-API load simulation, live GUI sessions with real key events, malicious-output handling, paste protection, dialog sizing and the Burp JNA scenario. A reference run is in [`docs/test-output-linux.txt`](docs/test-output-linux.txt). What is *not* covered, and a manual checklist for Windows and Burp, is in [TESTING.md](TESTING.md).
+110 automated checks cover security policy, real PTY processes and process-tree cleanup, a stubbed-API load simulation, live GUI sessions with real key events, malicious-output handling, paste protection, dialog sizing and the Burp JNA scenario. A reference run is in [`docs/test-output-linux.txt`](docs/test-output-linux.txt). What is *not* covered, and a manual checklist for Windows and Burp, is in [TESTING.md](TESTING.md).
 
 ## Project layout
 

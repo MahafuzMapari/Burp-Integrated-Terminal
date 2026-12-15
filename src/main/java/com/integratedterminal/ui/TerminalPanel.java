@@ -27,10 +27,12 @@ import javax.swing.JToolBar;
 import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
+import javax.swing.UIManager;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.KeyEventDispatcher;
 import java.awt.KeyboardFocusManager;
@@ -128,14 +130,15 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
         }
         JToolBar bar = new JToolBar();
         bar.setFloatable(false);
-        bar.add(button("New terminal", "Open a new terminal tab with the selected shell (Ctrl+Shift+T)", this::newTerminal));
+        newTerminalButton = button("New terminal", "Open a new terminal tab with the selected shell (Ctrl+Shift+T)", this::newTerminal);
+        bar.add(newTerminalButton);
         shellBox.setToolTipText("Shell for new terminals");
         shellBox.getAccessibleContext().setAccessibleName("Shell");
         shellBox.setMaximumSize(new java.awt.Dimension(240, 28));
         bar.add(shellBox);
         bar.addSeparator();
-        JButton elev = button("Run as Administrator / Root", "Open an elevated session through the operating system's own authorization", this::newElevated);
-        bar.add(elev);
+        elevatedButton = button("Run as Administrator / Root", "Open an elevated session through the operating system's own authorization", this::newElevated);
+        bar.add(elevatedButton);
         bar.addSeparator();
         bar.add(button("Clear", "Clear the display and scrollback (nothing is sent to the shell)", () -> withCurrent(TerminalSession::clear)));
         bar.add(button("Restart", "Restart the shell in this tab", this::restartCurrent));
@@ -149,20 +152,68 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
         return top;
     }
 
+    private final JLabel emptyTitle = new JLabel("No terminal sessions");
+    private final JPanel emptyBody = new JPanel();
+    private final JButton emptyOpen = new JButton("Open a terminal");
+    private final JButton emptyDetect = new JButton("Detect shells again");
+    private JButton newTerminalButton;
+    private JButton elevatedButton;
+
     private JPanel buildEmptyState() {
         JPanel p = new JPanel(new java.awt.GridBagLayout());
         JPanel col = new JPanel();
         col.setLayout(new javax.swing.BoxLayout(col, javax.swing.BoxLayout.Y_AXIS));
-        JLabel t = new JLabel("No terminal sessions");
-        t.setFont(t.getFont().deriveFont(Font.BOLD, 16f));
-        JLabel h = new JLabel("Open a terminal to run commands on the machine where Burp Suite is running.");
-        JButton b = new JButton("Open a terminal");
-        b.addActionListener(e -> newTerminal());
-        t.setAlignmentX(0.5f); h.setAlignmentX(0.5f); b.setAlignmentX(0.5f);
-        col.add(t); col.add(javax.swing.Box.createVerticalStrut(6)); col.add(h);
-        col.add(javax.swing.Box.createVerticalStrut(12)); col.add(b);
+        emptyTitle.setFont(emptyTitle.getFont().deriveFont(Font.BOLD, 16f));
+        emptyBody.setLayout(new javax.swing.BoxLayout(emptyBody, javax.swing.BoxLayout.Y_AXIS));
+        emptyOpen.addActionListener(e -> newTerminal());
+        emptyDetect.addActionListener(e -> { reloadShells(); });
+        emptyDetect.setVisible(false);
+        JButton emptySettings = new JButton("Open settings");
+        emptySettings.addActionListener(e -> openSettings());
+        emptySettings.setVisible(false);
+        emptySettings.setName("emptySettings");
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 0));
+        buttons.add(emptyOpen); buttons.add(emptyDetect); buttons.add(emptySettings);
+        emptyTitle.setAlignmentX(0.5f); emptyBody.setAlignmentX(0.5f); buttons.setAlignmentX(0.5f);
+        col.add(emptyTitle); col.add(javax.swing.Box.createVerticalStrut(8)); col.add(emptyBody);
+        col.add(javax.swing.Box.createVerticalStrut(12)); col.add(buttons);
         p.add(col);
         return p;
+    }
+
+    /** Shows the normal empty state, or, when no shell could be found, an error that names the missing prerequisite. */
+    private void updateShellDependentUi() {
+        boolean none = shells.isEmpty();
+        emptyBody.removeAll();
+        int w = Dialogs.widthFor(this, 0.5, 40, 70);
+        if (none) {
+            emptyTitle.setText("No supported shell found");
+            emptyTitle.setForeground(new Color(0xb3261e));
+            StringBuilder why = new StringBuilder(detector.describeRequirement());
+            java.util.List<String> rej = detector.lastRejections();
+            if (!rej.isEmpty()) {
+                why.append("\n\nThese programs exist but were not used:");
+                for (String r : rej) why.append("\n  \u2022 ").append(r);
+            }
+            why.append("\n\nInstall one of them, or point to a shell in Burp's settings (Integrated Terminal > Shell > Custom shell), then choose Detect shells again.");
+            emptyBody.add(Dialogs.wrapped(why.toString(), w, false, this));
+        } else {
+            emptyTitle.setText("No terminal sessions");
+            emptyTitle.setForeground(UIManager.getColor("Label.foreground"));
+            emptyBody.add(Dialogs.wrapped("Open a terminal to run commands on the machine where Burp Suite is running.", w, false, this));
+        }
+        emptyOpen.setVisible(!none);
+        emptyDetect.setVisible(none);
+        for (Component c : ((JPanel) emptyOpen.getParent()).getComponents()) if ("emptySettings".equals(c.getName())) c.setVisible(none);
+        if (newTerminalButton != null) {
+            newTerminalButton.setEnabled(!none);
+            newTerminalButton.setToolTipText(none ? "No shell found: see the message in the terminal area" : "Open a new terminal tab with the selected shell (Ctrl+Shift+T)");
+        }
+        if (elevatedButton != null) elevatedButton.setEnabled(!none);
+        shellBox.setEnabled(!none);
+        emptyBody.revalidate();
+        emptyBody.getParent().revalidate();
+        emptyBody.repaint();
     }
 
     private JPanel buildStatusBar() {
@@ -199,13 +250,18 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
         if (selected != null) for (ShellInfo s : shells) if (s.id().equals(selected.id())) pick = s;
         if (pick == null) pick = detector.pickDefault(config.get(), shells);
         if (pick != null) shellBox.setSelectedItem(pick);
+        if (shells.isEmpty()) {
+            log.error("No supported shell found. " + detector.describeRequirement()
+                    + (detector.lastRejections().isEmpty() ? "" : " Rejected: " + String.join("; ", detector.lastRejections())), null);
+        }
+        updateShellDependentUi();
     }
 
     private ShellInfo selectedShell() {
         ShellInfo s = (ShellInfo) shellBox.getSelectedItem();
         if (s == null) {
-            Dialogs.message(this, "No shell available", "No supported shell was found on this system. "
-                    + "You can configure a custom shell in Settings.", JOptionPane.WARNING_MESSAGE);
+            Dialogs.message(this, "No supported shell found", detector.describeRequirement()
+                    + " You can also configure a custom shell in Burp's settings (Integrated Terminal).", JOptionPane.WARNING_MESSAGE);
         }
         return s;
     }
@@ -287,19 +343,9 @@ public final class TerminalPanel extends JPanel implements TerminalTabManager.Li
             overwrite = true;
         }
         final boolean replace = overwrite;
-        final String text = s.exportText();
-        new SwingWorker<Void, Void>() {
-            @Override protected Void doInBackground() throws IOException {
-                com.integratedterminal.utils.SafeFiles.writeOwnerOnly(target, text, replace);
-                return null;
-            }
-            @Override protected void done() {
-                try { get(); } catch (Exception e) {
-                    Throwable c = e.getCause() != null ? e.getCause() : e;
-                    Dialogs.message(TerminalPanel.this, "Export failed", "The file could not be written: " + c.getMessage(), JOptionPane.ERROR_MESSAGE);
-                }
-            }
-        }.execute();
+        // The supplier is captured here (on the EDT); the text itself is built and written in the background.
+        ExportTask.create(s.exportTextSupplier(), target, replace, cause ->
+                Dialogs.message(TerminalPanel.this, "Export failed", "The file could not be written: " + cause.getMessage(), JOptionPane.ERROR_MESSAGE)).execute();
     }
 
     /** Opens Burp's native settings window; falls back to a dialog hosting the same form if that is not possible. */

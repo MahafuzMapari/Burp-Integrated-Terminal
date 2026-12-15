@@ -74,7 +74,7 @@ public final class TerminalSession {
     private ScheduledFuture<?> poller;      // EDT only
     private volatile boolean shown;         // this tab is on screen
     private volatile boolean panelShown;    // the extension's tab (parent of this view) is on screen
-    private int pollTick;                   // scheduler thread only
+    private volatile int pollTick;          // incremented by the scheduler thread, reset to 0 by the EDT
     private boolean userStopped;            // EDT only
 
     public TerminalSession(SessionServices svc, ShellInfo shell, boolean elevated, String name) {
@@ -129,6 +129,12 @@ public final class TerminalSession {
     /** Starts the shell. Only ever called from an explicit user action. */
     public void start() {
         if (!(state == State.NEW || state == State.EXITED || state == State.TERMINATED || state == State.FAILED)) return;
+        var exeErr = SecurityPolicy.validateExecutable(shell.executable());
+        if (exeErr.isPresent()) { // the shell was detected earlier but has since been removed, moved or changed
+            fail("The shell program " + shell.executable() + " is not available: " + exeErr.get()
+                    + " Install it again or choose another shell in Settings.");
+            return;
+        }
         TerminalSettings s = svc.config().get();
         String dir = effectiveStartDir();
         var dirErr = SecurityPolicy.validateWorkingDirectory(dir);
@@ -203,20 +209,40 @@ public final class TerminalSession {
     }
 
     /** Runs on the scheduler thread; only reads process state, then posts results to the EDT. */
+    private long lastPollErrorLogMs;       // scheduler thread only
+    private int suppressedPollErrors;       // scheduler thread only
+    private static final long POLL_ERROR_LOG_INTERVAL_MS = 60_000;
+
     private void poll(PtyProcess p) {
-        // scheduleWithFixedDelay silently cancels all future runs if one run throws, so a failure must never escape.
+        // scheduleWithFixedDelay silently cancels all future runs if one run throws, so a failure must never escape
+        // (except serious VM errors, which are logged and rethrown).
         try {
             pollOnce(p);
-        } catch (Throwable t) {
-            svc.log().debug("Status poll failed: " + t.getClass().getSimpleName());
+        } catch (IOException e) {
+            svc.log().debug("Status poll could not read process information: " + e.getClass().getSimpleName()); // expected, e.g. the process just exited
+        } catch (RuntimeException | Error e) {
+            logPollFailure(e);
+            if (e instanceof VirtualMachineError) throw e;
         }
     }
 
-    private void pollOnce(PtyProcess p) {
+    /** Unexpected poll failures are errors, but at most one is logged per minute so a persistent fault cannot flood the log. */
+    private void logPollFailure(Throwable t) {
+        long now = System.currentTimeMillis();
+        if (lastPollErrorLogMs != 0 && now - lastPollErrorLogMs < POLL_ERROR_LOG_INTERVAL_MS) { suppressedPollErrors++; return; }
+        String more = suppressedPollErrors > 0 ? " (" + suppressedPollErrors + " similar failures suppressed)" : "";
+        lastPollErrorLogMs = now;
+        suppressedPollErrors = 0;
+        svc.log().error("Status poll failed" + more, t);
+    }
+
+    private void pollOnce(PtyProcess p) throws IOException {
         // Cadence: visible tab every second; other tabs of a visible extension every 4 s; everything every 15 s while the
         // user is working in another Burp tab. Keeps background cost near zero without a stale-looking UI.
         int every = shown ? 1 : (panelShown ? 4 : 15);
-        if ((pollTick++ % every) != 0) return;
+        int tick = pollTick;
+        pollTick = tick + 1;
+        if ((tick % every) != 0) return;
         boolean nowBusy = svc.processes().hasChildProcesses(p);
         String cwd = readLinuxCwd(p.pid());
         boolean verified = elevated && privilege == PrivilegeLevel.ELEVATED_REQUESTED
@@ -229,13 +255,9 @@ public final class TerminalSession {
         }
     }
 
-    private static String readLinuxCwd(long pid) {
+    private static String readLinuxCwd(long pid) throws IOException {
         if (!System.getProperty("os.name", "").toLowerCase().contains("linux")) return "";
-        try {
-            return Files.readSymbolicLink(Path.of("/proc", Long.toString(pid), "cwd")).toString();
-        } catch (IOException | RuntimeException e) {
-            return "";
-        }
+        return Files.readSymbolicLink(Path.of("/proc", Long.toString(pid), "cwd")).toString();
     }
 
     private void onExit(PtyProcess p, int code) {
@@ -300,7 +322,17 @@ public final class TerminalSession {
 
     public void showSearch() { if (emulator != null && state != State.NEW) emulator.showSearch(); }
 
+    /** Direct export on the calling thread; for large scrollbacks use {@link #exportTextSupplier()} from a background thread. */
     public String exportText() { return emulator == null ? "" : emulator.exportText(); }
+
+    /**
+     * Captures this tab's current terminal (on the EDT) and returns a supplier that can be called from any thread. The
+     * buffer is read under the emulator's own lock, so it is safe while output is still arriving.
+     */
+    public java.util.function.Supplier<String> exportTextSupplier() {
+        final TerminalEmulator em = emulator;
+        return () -> em == null ? "" : em.exportText();
+    }
 
     public void applySettings(TerminalSettings s) {
         if (emulator == null) return;
